@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import Database from 'better-sqlite3'
 import { drizzle } from 'drizzle-orm/better-sqlite3'
 import { generateKeys, sign } from 'paseto-ts/v4'
@@ -10,6 +11,11 @@ import * as authSchema from '../db/auth-schema'
 import * as schema from '../db/schema'
 import type { Platform } from '../platform/interface'
 import { resetSitePublicOriginCache } from '../usecases/site/public-origin'
+
+const testPasswordProvider = {
+  hash: async (password: string) => `test:${password}`,
+  verify: async ({ hash, password }: { hash: string; password: string }) => hash === `test:${password}`,
+}
 
 const AUTH_SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS user (
@@ -44,7 +50,6 @@ const AUTH_SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS session_userId_idx ON session(user_id);
   CREATE TABLE IF NOT EXISTS account (
     id TEXT PRIMARY KEY,
-    issuer TEXT NOT NULL DEFAULT '',
     account_id TEXT NOT NULL,
     provider_id TEXT NOT NULL,
     user_id TEXT NOT NULL REFERENCES user(id) ON DELETE CASCADE,
@@ -59,7 +64,7 @@ const AUTH_SCHEMA_SQL = `
     updated_at INTEGER NOT NULL DEFAULT (cast(unixepoch('subsecond') * 1000 as integer))
   );
   CREATE INDEX IF NOT EXISTS account_userId_idx ON account(user_id);
-  CREATE UNIQUE INDEX IF NOT EXISTS account_issuer_providerAccountId_unique ON account(issuer, account_id);
+  CREATE UNIQUE INDEX IF NOT EXISTS account_providerId_accountId_unique ON account(provider_id, account_id);
   CREATE TABLE IF NOT EXISTS verification (
     id TEXT PRIMARY KEY,
     identifier TEXT NOT NULL,
@@ -106,6 +111,7 @@ const AUTH_SCHEMA_SQL = `
     user_id TEXT,
     client_id TEXT,
     scope TEXT,
+    resource TEXT,
     status TEXT NOT NULL,
     expires_at INTEGER NOT NULL,
     last_polled_at INTEGER,
@@ -129,11 +135,13 @@ const AUTH_SCHEMA_SQL = `
     id TEXT PRIMARY KEY,
     client_id TEXT NOT NULL UNIQUE,
     client_secret TEXT,
+    client_discovery_id TEXT,
     disabled INTEGER DEFAULT 0,
     skip_consent INTEGER,
     enable_end_session INTEGER,
     subject_type TEXT,
     scopes TEXT,
+    client_credentials_scopes TEXT,
     user_id TEXT REFERENCES user(id) ON DELETE CASCADE,
     created_at INTEGER NOT NULL DEFAULT (cast(unixepoch('subsecond') * 1000 as integer)),
     updated_at INTEGER NOT NULL DEFAULT (cast(unixepoch('subsecond') * 1000 as integer)),
@@ -151,6 +159,7 @@ const AUTH_SCHEMA_SQL = `
     backchannel_logout_uri TEXT,
     backchannel_logout_session_required INTEGER,
     token_endpoint_auth_method TEXT,
+    application_type TEXT,
     jwks TEXT,
     jwks_uri TEXT,
     grant_types TEXT,
@@ -313,14 +322,109 @@ const APP_SCHEMA_SQL = `
     status TEXT NOT NULL DEFAULT 'draft',
     trashed_at INTEGER,
     purged_at INTEGER,
+    created_by_actor_type TEXT,
+    created_by_actor_ref TEXT,
+    created_by_actor_issuer TEXT,
+    created_by_task_id TEXT,
+    metadata TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   );
+  CREATE INDEX IF NOT EXISTS matters_media_kind_idx
+    ON matters(org_id, metadata ->> '$.media.kind', created_at DESC, id DESC)
+    WHERE status = 'active' AND trashed_at IS NULL AND purged_at IS NULL;
   CREATE UNIQUE INDEX IF NOT EXISTS matters_active_name_uniq
     ON matters(org_id, parent, LOWER(name))
     WHERE status = 'active' AND trashed_at IS NULL;
   CREATE INDEX IF NOT EXISTS matters_list_page_idx
     ON matters(org_id, parent, status, trashed_at, purged_at, dirtype DESC, created_at, id);
+  CREATE INDEX IF NOT EXISTS matters_storage_object_idx ON matters(storage_id, object);
+  CREATE TABLE IF NOT EXISTS torrents (
+    id TEXT PRIMARY KEY,
+    info_hash TEXT NOT NULL UNIQUE,
+    storage_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    total_size INTEGER NOT NULL,
+    file_count INTEGER NOT NULL,
+    private INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    verified TEXT,
+    source_task_id TEXT,
+    source_downloader_id TEXT,
+    last_accessed_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS torrents_status_accessed_idx ON torrents(status, last_accessed_at);
+  CREATE TABLE IF NOT EXISTS torrent_files (
+    id TEXT PRIMARY KEY,
+    torrent_id TEXT NOT NULL REFERENCES torrents(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    file_idx INTEGER,
+    path TEXT,
+    layout_path TEXT NOT NULL,
+    size INTEGER NOT NULL DEFAULT 0,
+    mime TEXT NOT NULL DEFAULT '',
+    storage_id TEXT NOT NULL,
+    object_key TEXT,
+    media TEXT,
+    uploaded_at INTEGER
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS torrent_files_torrent_idx_uniq ON torrent_files(torrent_id, file_idx);
+  CREATE INDEX IF NOT EXISTS torrent_files_torrent_layout_idx ON torrent_files(torrent_id, layout_path);
+  CREATE UNIQUE INDEX IF NOT EXISTS torrent_files_storage_object_uniq ON torrent_files(storage_id, object_key);
+  CREATE TABLE IF NOT EXISTS workspace_torrents (
+    id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL REFERENCES organization(id) ON DELETE CASCADE,
+    torrent_id TEXT REFERENCES torrents(id) ON DELETE CASCADE,
+    info_hash TEXT,
+    source TEXT NOT NULL,
+    source_uri TEXT NOT NULL,
+    display_name TEXT,
+    task_id TEXT,
+    status TEXT NOT NULL,
+    error TEXT,
+    created_by_actor_type TEXT NOT NULL,
+    created_by_actor_ref TEXT NOT NULL,
+    created_by_actor_issuer TEXT,
+    last_played_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS workspace_torrents_org_torrent_uniq ON workspace_torrents(org_id, torrent_id);
+  CREATE INDEX IF NOT EXISTS workspace_torrents_org_created_idx ON workspace_torrents(org_id, created_at, id);
+  CREATE UNIQUE INDEX IF NOT EXISTS workspace_torrents_org_hash_uniq ON workspace_torrents(org_id, info_hash);
+  CREATE INDEX IF NOT EXISTS workspace_torrents_torrent_idx ON workspace_torrents(torrent_id);
+  CREATE INDEX IF NOT EXISTS workspace_torrents_task_idx ON workspace_torrents(task_id);
+  CREATE INDEX IF NOT EXISTS workspace_torrents_source_played_idx ON workspace_torrents(source, last_played_at);
+  CREATE TABLE IF NOT EXISTS stremthru_links (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    org_id TEXT NOT NULL REFERENCES organization(id) ON DELETE CASCADE,
+    torrent_file_id TEXT NOT NULL REFERENCES torrent_files(id) ON DELETE CASCADE,
+    url TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS stremthru_links_user_org_file_uniq ON stremthru_links(user_id, org_id, torrent_file_id);
+  CREATE INDEX IF NOT EXISTS stremthru_links_expires_idx ON stremthru_links(expires_at);
+  CREATE TABLE IF NOT EXISTS torrent_stream_chunks (
+    id TEXT PRIMARY KEY,
+    torrent_id TEXT NOT NULL REFERENCES torrents(id) ON DELETE CASCADE,
+    first_piece INTEGER NOT NULL,
+    piece_count INTEGER NOT NULL,
+    object_key TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS torrent_stream_chunks_torrent_first_uniq ON torrent_stream_chunks(torrent_id, first_piece);
+  CREATE TABLE IF NOT EXISTS torrent_stream_wants (
+    id TEXT PRIMARY KEY,
+    torrent_id TEXT NOT NULL REFERENCES torrents(id) ON DELETE CASCADE,
+    piece INTEGER NOT NULL,
+    wanted_at INTEGER NOT NULL
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS torrent_stream_wants_torrent_piece_uniq ON torrent_stream_wants(torrent_id, piece);
   CREATE TABLE IF NOT EXISTS webdav_dead_properties (
     id TEXT PRIMARY KEY,
     org_id TEXT NOT NULL,
@@ -569,6 +673,7 @@ const APP_SCHEMA_SQL = `
     download_limit INTEGER,
     views INTEGER NOT NULL DEFAULT 0,
     downloads INTEGER NOT NULL DEFAULT 0,
+    previews INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'active',
     private INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
@@ -659,6 +764,26 @@ const APP_SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS background_jobs_org_created_idx ON background_jobs(org_id, created_at);
   CREATE INDEX IF NOT EXISTS background_jobs_org_status_idx ON background_jobs(org_id, status);
   CREATE INDEX IF NOT EXISTS background_jobs_org_type_idx ON background_jobs(org_id, type);
+  CREATE UNIQUE INDEX IF NOT EXISTS background_jobs_active_media_library_scan_uniq
+    ON background_jobs(metadata ->> '$.libraryId')
+    WHERE type = 'media_library_scan' AND status IN ('queued', 'running');
+  CREATE TABLE IF NOT EXISTS media_libraries (
+    id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL REFERENCES organization(id) ON DELETE CASCADE,
+    folder_id TEXT NOT NULL,
+    fingerprint TEXT,
+    last_scanned_at INTEGER,
+    index_digest TEXT,
+    index_version TEXT,
+    created_by_user_id TEXT NOT NULL,
+    created_by_actor_type TEXT NOT NULL,
+    created_by_actor_ref TEXT,
+    created_by_actor_issuer TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS media_libraries_org_folder_uniq ON media_libraries(org_id, folder_id);
+  CREATE INDEX IF NOT EXISTS media_libraries_org_page_idx ON media_libraries(org_id, created_at, id);
   CREATE TABLE IF NOT EXISTS downloaders (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -693,6 +818,9 @@ const APP_SCHEMA_SQL = `
     id TEXT PRIMARY KEY,
     org_id TEXT NOT NULL,
     created_by_user_id TEXT NOT NULL,
+    requested_by_actor_type TEXT,
+    requested_by_actor_ref TEXT,
+    requested_by_actor_issuer TEXT,
     source_type TEXT NOT NULL,
     source_uri TEXT NOT NULL,
     display_name TEXT,
@@ -723,8 +851,13 @@ const APP_SCHEMA_SQL = `
     assigned_at INTEGER,
     started_at INTEGER,
     finished_at INTEGER,
-    deleted_at INTEGER
+    deleted_at INTEGER,
+    info_hash TEXT,
+    torrent_id TEXT,
+    torrent_role TEXT,
+    list_only INTEGER NOT NULL DEFAULT 0
   );
+  CREATE INDEX IF NOT EXISTS download_tasks_torrent_idx ON download_tasks(torrent_id, status);
   CREATE INDEX IF NOT EXISTS download_tasks_org_created_idx ON download_tasks(org_id, created_at);
   CREATE INDEX IF NOT EXISTS download_tasks_org_status_idx ON download_tasks(org_id, status);
   CREATE INDEX IF NOT EXISTS download_tasks_org_category_idx ON download_tasks(org_id, category);
@@ -851,6 +984,11 @@ const APP_SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS license_bindings_instance_idx ON license_bindings(instance_id);
 `
 
+const OBJECT_CHANGE_SCHEMA_SQL = readFileSync(
+  new URL('../../migrations/0120_object-changes.sql', import.meta.url),
+  'utf8',
+)
+
 export async function createTestApp(
   envOverrides: Record<string, string> = {},
   bindingOverrides: Record<string, unknown> = {},
@@ -863,6 +1001,7 @@ export async function createTestApp(
   const sqlite = new Database(':memory:')
   sqlite.exec(AUTH_SCHEMA_SQL)
   sqlite.exec(APP_SCHEMA_SQL)
+  sqlite.exec(OBJECT_CHANGE_SCHEMA_SQL)
 
   const db = drizzle(sqlite, { schema: { ...schema, ...authSchema } })
   const platform: Platform = {
@@ -870,7 +1009,17 @@ export async function createTestApp(
     getEnv: (key: string) => envOverrides[key] ?? (key === 'BETTER_AUTH_SECRET' ? 'test-secret' : undefined),
     getBinding: <T = unknown>(key: string) => bindingOverrides[key] as T | undefined,
   }
-  const auth = await createAuth(platform, 'test-secret', 'http://localhost:3000', undefined, backgroundTaskHandler)
+  // Auth integration tests exercise the HTTP/database contract. The production
+  // scrypt implementation has its own focused tests and would otherwise add a
+  // deliberately expensive hash to every signup performed by this shared fixture.
+  const auth = await createAuth(
+    platform,
+    'test-secret',
+    'http://localhost:3000',
+    undefined,
+    backgroundTaskHandler,
+    testPasswordProvider,
+  )
   const deps = createDeps(platform)
   const app = createApp(platform, auth, deps)
 
@@ -905,7 +1054,24 @@ export async function authedHeaders(
   return { Cookie: cookies.join('; '), Origin: 'http://localhost:3000' }
 }
 
-const { secretKey: TEST_LICENSE_SECRET, publicKey: TEST_LICENSE_PUBLIC } = generateKeys('public')
+// One throwaway signing key per issuer, trusted through the test-only key hook
+// with that issuer and exact host matching.
+const testLicenseSecrets = new Map<string, string>()
+
+async function testLicenseSecretFor(issuer: string): Promise<string> {
+  const existing = testLicenseSecrets.get(issuer)
+  if (existing) return existing
+  const { secretKey, publicKey } = generateKeys('public')
+  const { trustLicenseKeyForTesting } = await import('../domain/license-keys.js')
+  trustLicenseKeyForTesting({
+    name: 'test',
+    publicKey,
+    issuer: { kind: 'exact', origin: issuer },
+    hosts: { kind: 'exact' },
+  })
+  testLicenseSecrets.set(issuer, secretKey)
+  return secretKey
+}
 
 function nowSec(): number {
   return Math.floor(Date.now() / 1000)
@@ -921,27 +1087,29 @@ export async function seedProLicense(db: Awaited<ReturnType<typeof createTestApp
 /**
  * Insert a Business license binding row so commercial feature gates resolve as enabled.
  */
-export async function seedBusinessLicense(db: Awaited<ReturnType<typeof createTestApp>>['db']) {
-  return seedLicense(db, { edition: 'business' })
+export async function seedBusinessLicense(
+  db: Awaited<ReturnType<typeof createTestApp>>['db'],
+  issuer = ZPAN_CLOUD_URL_DEFAULT,
+) {
+  return seedLicense(db, { edition: 'business', issuer })
 }
 
 async function seedLicense(
   db: Awaited<ReturnType<typeof createTestApp>>['db'],
   input: {
     edition: LicenseEdition
+    issuer?: string
   },
 ) {
-  const { PUBLIC_KEYS } = await import('../domain/license-keys.js')
-  if (!PUBLIC_KEYS.includes(TEST_LICENSE_PUBLIC)) {
-    PUBLIC_KEYS.unshift(TEST_LICENSE_PUBLIC)
-  }
+  const issuer = input.issuer ?? ZPAN_CLOUD_URL_DEFAULT
+  const secretKey = await testLicenseSecretFor(issuer)
 
   const { createLicenseBindingRepo } = await import('../adapters/repos/license-binding.js')
   const issuedAt = nowSec()
   const expiresAt = issuedAt + 3600
-  const cachedCert = sign(TEST_LICENSE_SECRET, {
+  const cachedCert = sign(secretKey, {
     type: 'zpan.license',
-    issuer: ZPAN_CLOUD_URL_DEFAULT,
+    issuer,
     subject: 'test-binding',
     accountId: 'test-account',
     instanceId: 'test-instance',

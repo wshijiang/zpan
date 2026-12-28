@@ -42,6 +42,7 @@ import {
   type StorageRecord,
   type StorageRepo,
   type StorageUsageRepo,
+  type TorrentRepo,
 } from './ports'
 import { confirmDownloadTraffic, meterDownloadTraffic } from './store/traffic-metering'
 
@@ -108,6 +109,7 @@ function makeDeps(
     objectUploadSessions?: Partial<ObjectUploadSessionRepo>
     downloaders?: Partial<DownloaderRepo>
     downloadTasks?: Partial<DownloadTaskRepo>
+    torrents?: Partial<TorrentRepo>
   } = {},
 ) {
   const record = vi.fn(async () => {})
@@ -193,6 +195,7 @@ function makeDeps(
       ...overrides.objectUploadSessions,
     } as unknown as ObjectUploadSessionRepo,
     downloaders: { ...overrides.downloaders } as unknown as DownloaderRepo,
+    torrents: { findEntryByObject: async () => null, ...overrides.torrents } as unknown as TorrentRepo,
     downloadTasks: {
       findRecord: async () =>
         ({ id: 't1', assignedDownloaderId: 'd1', status: 'uploading' }) as unknown as DownloadTaskRecord,
@@ -395,6 +398,29 @@ describe('object usecase', () => {
         expect.objectContaining({ type: 'folder', size: 0, status: 'active', object: '' }),
       )
       expect(presignUpload).not.toHaveBeenCalled()
+    })
+
+    it('persists the stable OAuth agent identity on a created object', async () => {
+      const create = vi.fn(async () => folder('agent-folder', { name: 'Agent Folder' }))
+      const { deps } = makeDeps({ matter: { create } })
+
+      await createObject(deps, {
+        orgId: 'o1',
+        actor: {
+          kind: 'user',
+          userId: 'owner-1',
+          identity: { type: 'oauth', ref: 'agent-1', issuer: 'https://realm.example.com' },
+        },
+        input: { name: 'Agent Folder', type: 'folder', dirtype: DirType.USER_FOLDER, parent: '' },
+      })
+
+      expect(create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          createdByActorType: 'oauth',
+          createdByActorRef: 'agent-1',
+          createdByActorIssuer: 'https://realm.example.com',
+        }),
+      )
     })
 
     it('creates a small file draft and returns single-PUT upload instructions', async () => {
@@ -1664,7 +1690,12 @@ describe('object usecase', () => {
       expect(source.object).toBe('legacy_/source-file-.txt')
       expect(destinationKey).toMatch(/^o1\/u1\/\d{8}\/[A-Za-z0-9]{17}\.txt$/)
       expect(copyObjectS3).toHaveBeenCalledWith(storage, source.object, storage, destinationKey)
-      expect(copy).toHaveBeenCalledWith(source, 'Dest', destinationKey, { onConflict: undefined })
+      expect(copy).toHaveBeenCalledWith(source, 'Dest', destinationKey, {
+        onConflict: undefined,
+        createdByActorType: 'user',
+        createdByActorRef: 'u1',
+        createdByActorIssuer: null,
+      })
     })
 
     it('returns not_found for a missing source', async () => {

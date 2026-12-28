@@ -5,7 +5,7 @@ import type { DavLock } from '../domain/webdav'
 import type { WebDavMountPath } from '../domain/webdav-public-url'
 import type { Platform } from '../platform/interface'
 import type { Deps } from '../usecases/deps'
-import type { WebDavTarget } from '../usecases/ports'
+import type { ActorIdentity, WebDavTarget } from '../usecases/ports'
 import type { TransferAuditTarget } from '../usecases/transfer-activity'
 
 export type Env = {
@@ -56,8 +56,9 @@ export type AuthPrincipal =
     }
   | {
       kind: 'oauth'
-      actorIssuer: string
-      actorSubject: string
+      /** Set only for a token from the Agent broker's token exchange. */
+      actorIssuer: string | null
+      actorSubject: string | null
       clientId: string
       orgId: string
       userId: string
@@ -121,7 +122,7 @@ export type AuthzContext =
       userId: string
       workspace: { mode: 'bound'; orgId: string }
       grantedScopes: ReadonlySet<AuthorizationScope>
-      actor: { type: 'oauth'; ref: string; issuer: string }
+      actor: { type: 'oauth'; ref: string; issuer?: string }
       state: { clientId: string; role?: string }
     }
   | {
@@ -129,7 +130,7 @@ export type AuthzContext =
       userId: null
       workspace: { mode: 'none'; orgId: null }
       grantedScopes: ReadonlySet<AuthorizationScope>
-      actor: { type: 'downloader'; ref: string }
+      actor: { type: 'device'; ref: string }
       state: Record<string, unknown>
     }
   | {
@@ -145,7 +146,7 @@ export type AuthzContext =
       userId: string
       workspace: { mode: 'bound'; orgId: string }
       grantedScopes: ReadonlySet<AuthorizationScope>
-      actor: { type: 'task-upload'; ref: string }
+      actor: { type: 'device'; ref: string }
       state: { downloaderId: string; taskId: string }
     }
 
@@ -155,6 +156,15 @@ export function workspaceOrgId(context: AuthzContext): string | null {
 
 export function boundWorkspaceOrgId(context: AuthzContext): string | null {
   return context.workspace.mode === 'bound' ? context.workspace.orgId : null
+}
+
+export function authzActorIdentity(context: AuthzContext): ActorIdentity | null {
+  if (!context.actor) return null
+  return {
+    type: context.actor.type,
+    ref: context.actor.ref,
+    issuer: 'issuer' in context.actor ? (context.actor.issuer ?? null) : null,
+  }
 }
 
 export const anonymousAuthzContext = (): AuthzContext => ({

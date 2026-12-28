@@ -2,9 +2,9 @@ import type { AuditEvent } from '@shared/types'
 import { useInfiniteQuery } from '@tanstack/react-query'
 import { createFileRoute } from '@tanstack/react-router'
 import { useTranslation } from 'react-i18next'
-import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
-import { Button } from '@/components/ui/button'
+import { ActorIdentity, auditEventActor } from '@/components/actor-identity'
 import { Card } from '@/components/ui/card'
+import { useInfiniteScroll } from '@/hooks/useInfiniteScroll'
 import { listTeamActivities } from '@/lib/api'
 
 export const Route = createFileRoute('/_authenticated/teams/$teamId/activity')({
@@ -26,15 +26,6 @@ function relativeTime(timestamp: string | Date): string {
   if (diffDay === 1) return 'yesterday'
   if (diffDay < 30) return `${diffDay} days ago`
   return date.toLocaleDateString()
-}
-
-function userInitials(name: string): string {
-  return name
-    .split(' ')
-    .map((n) => n[0])
-    .join('')
-    .toUpperCase()
-    .slice(0, 2)
 }
 
 function ActivityItem({ event }: { event: AuditEvent }) {
@@ -59,39 +50,17 @@ function ActivityItem({ event }: { event: AuditEvent }) {
   }
 
   const createdAt = new Date(event.createdAt as unknown as string | number)
-  const actorLabel = formatActor(event)
-  const actorImage = event.actorType === 'user' ? event.user.image : null
-
   return (
     <div className="flex items-start gap-3 py-3">
-      <Avatar className="h-8 w-8 flex-shrink-0">
-        {actorImage && <AvatarImage src={actorImage} alt={actorLabel} />}
-        <AvatarFallback className="text-xs">{userInitials(actorLabel)}</AvatarFallback>
-      </Avatar>
       <div className="min-w-0 flex-1">
-        <p className="text-sm">
-          <span className="font-medium">{actorLabel}</span> <span className="text-muted-foreground">{detail}</span>
-        </p>
+        <div className="flex flex-wrap items-center gap-2 text-sm">
+          <ActorIdentity actor={auditEventActor(event)} />
+          <span className="text-muted-foreground">{detail}</span>
+        </div>
         <p className="text-xs text-muted-foreground">{relativeTime(createdAt)}</p>
       </div>
     </div>
   )
-}
-
-function formatActor(event: AuditEvent): string {
-  if (event.actorType === 'oauth') {
-    const identity = event.actorRef ?? 'unknown'
-    return event.actorIssuer ? `Agent:${identity} · ${event.actorIssuer}` : `Agent:${identity}`
-  }
-  if (event.user.name) return event.user.name
-  if (event.userId) return event.userId
-  if (event.actorType === 'api_key') return event.actorRef ? `API key:${event.actorRef}` : 'API key'
-  if (event.actorType === 'agent') return event.actorRef ? `Agent:${event.actorRef}` : 'Agent'
-  if (event.actorType === 'anonymous') return 'Anonymous'
-  if (event.actorType === 'system') return event.actorRef ? `System:${event.actorRef}` : 'System'
-  if (event.actorType === 'downloader') return event.actorRef ? `Downloader:${event.actorRef}` : 'Downloader'
-  if (event.actorType === 'task-upload') return event.actorRef ? `Task upload:${event.actorRef}` : 'Task upload'
-  return 'Unknown'
 }
 
 function TeamActivityPage() {
@@ -102,13 +71,11 @@ function TeamActivityPage() {
 
   const { data, fetchNextPage, hasNextPage, isFetchingNextPage, isPending, error } = useInfiniteQuery({
     queryKey: ['team-activity', teamId],
-    queryFn: ({ pageParam = 1 }) => listTeamActivities(teamId, pageParam as number, PAGE_SIZE),
-    initialPageParam: 1,
-    getNextPageParam: (lastPage) => {
-      const loaded = (lastPage.page - 1) * lastPage.pageSize + lastPage.items.length
-      return loaded < lastPage.total ? lastPage.page + 1 : undefined
-    },
+    queryFn: ({ pageParam }) => listTeamActivities(teamId, { pageToken: pageParam, pageSize: PAGE_SIZE }),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (lastPage) => lastPage.nextPageToken ?? undefined,
   })
+  const loadMoreRef = useInfiniteScroll<HTMLDivElement>({ hasNextPage, isFetchingNextPage, fetchNextPage })
 
   const allItems = data?.pages.flatMap((p) => p.items) ?? []
 
@@ -151,10 +118,8 @@ function TeamActivityPage() {
       )}
 
       {hasNextPage && (
-        <div className="pt-2 text-center">
-          <Button variant="outline" size="sm" onClick={() => fetchNextPage()} disabled={isFetchingNextPage}>
-            {isFetchingNextPage ? '...' : t('activity.loadMore')}
-          </Button>
+        <div ref={loadMoreRef} className="py-3 text-center text-sm text-muted-foreground" role="status">
+          {isFetchingNextPage ? t('common.loading') : null}
         </div>
       )}
     </div>

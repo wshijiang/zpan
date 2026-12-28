@@ -54,6 +54,7 @@ import {
   badRequest,
   type CloudStoreRepo,
   conflict,
+  externalError,
   forbidden,
   type LicensingCloudGateway,
   notFound,
@@ -200,10 +201,22 @@ function capacityPurchaseCloudError(error: CloudError): AppError {
     return badRequest('Invalid capacity offer', 'CAPACITY_OFFER_NOT_FOUND')
   }
   const reason = error.error.toUpperCase()
-  if (error.status === 400 || error.status === 422) return badRequest(error.error, reason)
-  if (error.status === 404 || error.status === 409) return conflict(error.error, reason)
-  return badGateway(error.error)
+  if (error.status === 400 || error.status === 422) {
+    return externalError((message) => badRequest(message, reason), error.error, 'ZPan Cloud rejected the request')
+  }
+  if (error.status === 404 || error.status === 409) {
+    return externalError((message) => conflict(message, reason), error.error, 'Purchase request conflict')
+  }
+  return cloudFailure(error.error)
 }
+
+const CLOUD_FAILED = 'ZPan Cloud could not complete the request. Try again later.'
+
+/** The 403 for a store that is not bound; `code` is the readiness failure. */
+export const storeNotBound = (code: string) => externalError(forbidden, code, CLOUD_FAILED)
+
+/** The 502 for a failed Cloud request; `error` is the Cloud code or exception text. */
+export const cloudFailure = (error: string) => externalError(badGateway, error, CLOUD_FAILED)
 
 // ─── Storefront reads ────────────────────────────────────────────────────────
 
@@ -215,7 +228,7 @@ async function listDeliverables(
   deliverableType: 'zpan.plan' | 'zpan.credits',
 ): Promise<StorefrontReadOutcome<{ items: unknown[]; total: number }>> {
   const ready = await getStoreReadiness(deps)
-  if (!ready.ready) return { ok: false, error: forbidden(ready.error) }
+  if (!ready.ready) return { ok: false, error: storeNotBound(ready.error) }
   const result = await cloudRequest(deps, cloudBaseUrl, async ({ client, storeId }) =>
     unwrapCloudResponse(
       await client.stores[':storeId'].products.$get({
@@ -225,7 +238,7 @@ async function listDeliverables(
       cloudPackageListResponseSchema,
     ),
   )
-  if (isCloudError(result)) return { ok: false, error: badGateway(result.error) }
+  if (isCloudError(result)) return { ok: false, error: cloudFailure(result.error) }
   const items = result.items.filter((item) => item.metadata.deliverable.type === deliverableType)
   return { ok: true, value: { ...result, items, total: items.length } }
 }
@@ -257,7 +270,7 @@ export async function listCapacityOffers(
       storePublicationSchema,
     ),
   )
-  if (isCloudError(publication)) return { ok: false, error: badGateway(publication.error) }
+  if (isCloudError(publication)) return { ok: false, error: cloudFailure(publication.error) }
   const quota = await deps.quota.getEffectiveQuota(params.orgId)
   const capacityOutsideCurrentPlan = Math.max(0, quota.quota - (quota.currentPlan?.storageBytes ?? 0))
   const minimumStorageBytes = Math.max(1, quota.used + params.requestedBytes - capacityOutsideCurrentPlan)
@@ -364,7 +377,7 @@ export async function purchaseCapacity(
   },
 ): Promise<CapacityPurchaseOutcome> {
   const ready = await getStoreReadiness(deps)
-  if (!ready.ready) return { ok: false, error: forbidden(ready.error) }
+  if (!ready.ready) return { ok: false, error: storeNotBound(ready.error) }
 
   const context = await cloudRequest(deps, cloudBaseUrl, async (bound) => {
     const publication = await unwrapCloudResponse(
@@ -402,12 +415,19 @@ export async function purchaseCapacity(
     if (receiverResponse.status === 404) throw new Error('x402_receiver_not_found')
     const receiver = await unwrapCloudResponse(receiverResponse, x402ReceiverSchema)
     if (receiver.status !== 'active') throw new Error('x402_receiver_not_active')
-    return { ...bound, productId, priceId, product, price, receiver }
+    return { ...bound, productId, priceId, product, price, receiver, storageBytes }
   })
   if (isCloudError(context)) return { ok: false, error: capacityPurchaseCloudError(context) }
 
   let intent = await deps.x402CapacityPurchases.get(params.orgId, params.resourceId, params.requestHash)
   if (!intent) {
+    const quota = await deps.quota.getEffectiveQuota(params.orgId)
+    if (context.storageBytes <= (quota.currentPlan?.storageBytes ?? 0)) {
+      return {
+        ok: false,
+        error: conflict('Capacity offer does not increase the workspace quota', 'CAPACITY_OFFER_NOT_UPGRADE'),
+      }
+    }
     try {
       intent = await deps.x402CapacityPurchases.create({
         orgId: params.orgId,
@@ -641,7 +661,7 @@ export async function listTargets(
   userId: string,
 ): Promise<StorefrontReadOutcome<{ items: CloudStoreTarget[]; total: number }>> {
   const ready = await getStoreReadiness(deps)
-  if (!ready.ready) return { ok: false, error: forbidden(ready.error) }
+  if (!ready.ready) return { ok: false, error: storeNotBound(ready.error) }
   const items = await deps.cloudStore.getAccessibleTargets(userId)
   return { ok: true, value: { items, total: items.length } }
 }
@@ -656,7 +676,7 @@ export async function getCreditBalance(
   orgId: string,
 ): Promise<StorefrontReadOutcome<unknown>> {
   const ready = await getStoreReadiness(deps)
-  if (!ready.ready) return { ok: false, error: forbidden(ready.error) }
+  if (!ready.ready) return { ok: false, error: storeNotBound(ready.error) }
   const result = await cloudRequest(deps, cloudBaseUrl, async ({ client, storeId }) =>
     unwrapCloudResponse(
       await client.stores[':storeId']['credit-accounts'][':customerId'].balance.$get({
@@ -665,7 +685,7 @@ export async function getCreditBalance(
       cloudCreditBalanceResponseSchema,
     ),
   )
-  if (isCloudError(result)) return { ok: false, error: badGateway(result.error) }
+  if (isCloudError(result)) return { ok: false, error: cloudFailure(result.error) }
   return { ok: true, value: result }
 }
 
@@ -675,7 +695,7 @@ export async function getCreditLedger(
   orgId: string,
 ): Promise<StorefrontReadOutcome<unknown>> {
   const ready = await getStoreReadiness(deps)
-  if (!ready.ready) return { ok: false, error: forbidden(ready.error) }
+  if (!ready.ready) return { ok: false, error: storeNotBound(ready.error) }
   const result = await cloudRequest(deps, cloudBaseUrl, async ({ client, storeId }) =>
     unwrapCloudResponse(
       await client.stores[':storeId']['credit-accounts'][':customerId']['ledger-entries'].$get({
@@ -685,7 +705,7 @@ export async function getCreditLedger(
       cloudCreditLedgerResponseSchema,
     ),
   )
-  if (isCloudError(result)) return { ok: false, error: badGateway(result.error) }
+  if (isCloudError(result)) return { ok: false, error: cloudFailure(result.error) }
   return { ok: true, value: result }
 }
 
@@ -695,7 +715,7 @@ export async function redeemGiftCard(
   params: { orgId: string; input: RedeemGiftCardInput },
 ): Promise<StorefrontReadOutcome<unknown>> {
   const ready = await getStoreReadiness(deps)
-  if (!ready.ready) return { ok: false, error: forbidden(ready.error) }
+  if (!ready.ready) return { ok: false, error: storeNotBound(ready.error) }
   const result = await cloudRequest(deps, cloudBaseUrl, async ({ client, storeId }) =>
     unwrapCloudResponse(
       await client.stores[':storeId']['credit-accounts'][':customerId'].redemptions.$post({
@@ -705,7 +725,7 @@ export async function redeemGiftCard(
       redeemGiftCardResponseSchema,
     ),
   )
-  if (isCloudError(result)) return { ok: false, error: badGateway(result.error) }
+  if (isCloudError(result)) return { ok: false, error: cloudFailure(result.error) }
   return { ok: true, value: result }
 }
 
@@ -715,14 +735,14 @@ export async function getDiscountQuote(
   input: DiscountQuoteInput,
 ): Promise<StorefrontReadOutcome<unknown>> {
   const ready = await getStoreReadiness(deps)
-  if (!ready.ready) return { ok: false, error: forbidden(ready.error) }
+  if (!ready.ready) return { ok: false, error: storeNotBound(ready.error) }
   const result = await cloudRequest(deps, cloudBaseUrl, async ({ client, storeId }) =>
     unwrapCloudResponse(
       await client.stores[':storeId']['discount-quotes'].$post({ param: { storeId }, json: input }),
       cloudDiscountQuoteResponseSchema,
     ),
   )
-  if (isCloudError(result)) return { ok: false, error: badGateway(result.error) }
+  if (isCloudError(result)) return { ok: false, error: cloudFailure(result.error) }
   return { ok: true, value: result }
 }
 
@@ -732,7 +752,7 @@ export async function createBillingPortalSession(
   params: { orgId: string; origin: string },
 ): Promise<StorefrontReadOutcome<unknown>> {
   const ready = await getStoreReadiness(deps)
-  if (!ready.ready) return { ok: false, error: forbidden(ready.error) }
+  if (!ready.ready) return { ok: false, error: storeNotBound(ready.error) }
   const result = await cloudRequest(deps, cloudBaseUrl, async ({ client, storeId }) =>
     unwrapCloudResponse(
       await client.stores[':storeId'].billing['portal-sessions'].$post({
@@ -742,7 +762,7 @@ export async function createBillingPortalSession(
       cloudBillingPortalSessionResponseSchema,
     ),
   )
-  if (isCloudError(result)) return { ok: false, error: badGateway(result.error) }
+  if (isCloudError(result)) return { ok: false, error: cloudFailure(result.error) }
   return { ok: true, value: result }
 }
 
@@ -762,7 +782,7 @@ export async function createCheckout(
   params: { userId: string; orgId: string; origin: string; input: CheckoutInput },
 ): Promise<CheckoutOutcome> {
   const ready = await getStoreReadiness(deps)
-  if (!ready.ready) return { ok: false, error: forbidden(ready.error) }
+  if (!ready.ready) return { ok: false, error: storeNotBound(ready.error) }
   const { userId, orgId, origin, input } = params
 
   const product = await cloudRequest(deps, cloudBaseUrl, async ({ client, storeId }) =>
@@ -773,7 +793,7 @@ export async function createCheckout(
       cloudPackageResponseSchema,
     ),
   )
-  if (isCloudError(product)) return { ok: false, error: badGateway(product.error) }
+  if (isCloudError(product)) return { ok: false, error: cloudFailure(product.error) }
 
   const price = input.priceId
     ? product.prices.find(
@@ -804,7 +824,7 @@ export async function createCheckout(
       cloudOrderResponseSchema,
     ),
   )
-  if (isCloudError(order)) return { ok: false, error: badGateway(order.error) }
+  if (isCloudError(order)) return { ok: false, error: cloudFailure(order.error) }
 
   const payment = await cloudRequest(deps, cloudBaseUrl, async ({ client, storeId }) =>
     unwrapCloudResponse(
@@ -819,7 +839,7 @@ export async function createCheckout(
       cloudCheckoutResponseSchema,
     ),
   )
-  if (isCloudError(payment)) return { ok: false, error: badGateway(payment.error) }
+  if (isCloudError(payment)) return { ok: false, error: cloudFailure(payment.error) }
   return { ok: true, value: payment }
 }
 
@@ -858,7 +878,7 @@ export async function continueOrderPayment(
   const orderId = params.orderId
 
   const order = await fetchOrder(deps, cloudBaseUrl, orderId)
-  if (isCloudError(order)) return { ok: false, error: badGateway(order.error) }
+  if (isCloudError(order)) return { ok: false, error: cloudFailure(order.error) }
   if (!orderBelongsToTarget(order.target, params.orgId)) return { ok: false, error: forbidden() }
 
   const result = await cloudRequest(deps, cloudBaseUrl, async ({ client, storeId }) =>
@@ -870,7 +890,7 @@ export async function continueOrderPayment(
       cloudCheckoutResponseSchema,
     ),
   )
-  if (isCloudError(result)) return { ok: false, error: badGateway(result.error) }
+  if (isCloudError(result)) return { ok: false, error: cloudFailure(result.error) }
   return { ok: true, value: result }
 }
 
@@ -883,7 +903,7 @@ export async function cancelOrder(
   const orderId = params.orderId
 
   const order = await fetchOrder(deps, cloudBaseUrl, orderId)
-  if (isCloudError(order)) return { ok: false, error: badGateway(order.error) }
+  if (isCloudError(order)) return { ok: false, error: cloudFailure(order.error) }
   if (!orderBelongsToTarget(order.target, params.orgId)) return { ok: false, error: forbidden() }
 
   const result = await cloudRequest(deps, cloudBaseUrl, async ({ client, storeId }) =>
@@ -895,7 +915,7 @@ export async function cancelOrder(
       cloudOrderResponseSchema,
     ),
   )
-  if (isCloudError(result)) return { ok: false, error: badGateway(result.error) }
+  if (isCloudError(result)) return { ok: false, error: cloudFailure(result.error) }
   return { ok: true, value: result }
 }
 
@@ -946,6 +966,7 @@ export async function processDeliveryWebhook(
     )
     return { ok: true, duplicate: result.duplicate, eventId: result.eventId, receipt: parsed.data }
   } catch (error) {
-    return { ok: false, error: badRequest((error as Error).message) }
+    const text = error instanceof Error ? error.message : String(error)
+    return { ok: false, error: externalError(badRequest, text, 'The quota change could not be applied') }
   }
 }

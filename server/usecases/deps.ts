@@ -4,18 +4,22 @@
 
 import type {
   AdminStatsRepo,
+  AgentInfoGateway,
   AnnouncementRepo,
   ApiKeyGateway,
-  ArchiveJobsGateway,
   ArchiveTargetFolderRepo,
+  AuditActorDirectory,
   AuditRepo,
+  BackgroundJobQueue,
   BackgroundJobRepo,
   CacheService,
   ChangelogProvider,
   CloudStoreRepo,
   CloudTrafficReportRepo,
+  DeletedOrganizationRepo,
   DownloaderBootstrapCredentialRepo,
   DownloaderRepo,
+  DownloadHubGateway,
   DownloadTaskRepo,
   DownloadTokenGateway,
   EmailGateway,
@@ -28,11 +32,14 @@ import type {
   LicenseBindingRepo,
   LicensingCloudGateway,
   MatterRepo,
+  MediaLibraryRepo,
   MemberCountRepo,
   NotificationRepo,
   OAuthGateway,
+  ObjectChangeRepo,
   ObjectUploadSessionRepo,
   OrgRepo,
+  PieceHasherGateway,
   ProfileRepo,
   QuotaRepo,
   RemoteDownloadUsageRepo,
@@ -44,12 +51,16 @@ import type {
   StorageRepo,
   StorageUsageBreakdownRepo,
   StorageUsageRepo,
+  StremThruLinkRepo,
   SystemOptionsRepo,
   TeamInviteRepo,
   TeamRepo,
+  TorrentRepo,
+  TorrentStreamRepo,
   UserAdminRepo,
   WebDavPathRepo,
   WebDavStateRepo,
+  WorkspaceTorrentRepo,
   X402CapacityPurchaseRepo,
   ZipGateway,
   ZipPlanRepo,
@@ -57,19 +68,23 @@ import type {
 
 export interface Deps {
   audit: AuditRepo
+  auditActorDirectory: AuditActorDirectory
+  agentInfo: AgentInfoGateway
   adminStats: AdminStatsRepo
   oauth: OAuthGateway
   announcements: AnnouncementRepo
   apiKeys: ApiKeyGateway
-  archiveJobs: ArchiveJobsGateway
   archiveTargetFolders: ArchiveTargetFolderRepo
   backgroundJobs: BackgroundJobRepo
+  jobQueue: BackgroundJobQueue
   cache: CacheService
   imageDomains: ImageDomainProviderGateway
   changelog: ChangelogProvider
   cloudStore: CloudStoreRepo
   cloudTrafficReports: CloudTrafficReportRepo
+  deletedOrganizations: DeletedOrganizationRepo
   downloaders: DownloaderRepo
+  downloadHub: DownloadHubGateway
   downloaderBootstrapCredentials: DownloaderBootstrapCredentialRepo
   downloadTasks: DownloadTaskRepo
   downloadTokens: DownloadTokenGateway
@@ -80,16 +95,20 @@ export interface Deps {
   imageUpload: ImageUpload
   instance: InstanceRepo
   licenseBinding: LicenseBindingRepo
+  licenseCloudBaseUrl?: string
   licensingCloud: LicensingCloudGateway
   matter: MatterRepo
+  mediaLibraries: MediaLibraryRepo
   memberCount: MemberCountRepo
   notifications: NotificationRepo
   objectUploadSessions: ObjectUploadSessionRepo
+  pieceHasher: PieceHasherGateway
   org: OrgRepo
   profiles: ProfileRepo
   quota: QuotaRepo
   remoteDownloadUsage: RemoteDownloadUsageRepo
   resourceChanges: ResourceChangeRepo
+  objectChanges: ObjectChangeRepo
   s3: S3Gateway
   shareNotifications: ShareNotificationRepo
   share: ShareRepo
@@ -100,6 +119,10 @@ export interface Deps {
   systemOptions: SystemOptionsRepo
   teams: TeamRepo
   teamInvites: TeamInviteRepo
+  torrents: TorrentRepo
+  workspaceTorrents: WorkspaceTorrentRepo
+  stremthruLinks: StremThruLinkRepo
+  torrentStream: TorrentStreamRepo
   userAdmin: UserAdminRepo
   webdavPath: WebDavPathRepo
   webdavState: WebDavStateRepo

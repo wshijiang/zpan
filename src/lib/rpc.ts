@@ -6,6 +6,8 @@ import type {
   AdminSiteInvitationsRoute,
   AdminStatsRoute,
   AdminTeamsRoute,
+  AdminTorrentSettingsRoute,
+  AdminTorrentsRoute,
   AnnouncementsRoute,
   AuthedSharesRoute,
   AuthProvidersRoute,
@@ -15,6 +17,7 @@ import type {
   ConfigzRoute,
   DownloaderSelfRoute,
   DownloadersRoute,
+  DownloadTasksLiveRoute,
   DownloadTasksRoute,
   EmailConfigRoute,
   EventsRoute,
@@ -23,6 +26,8 @@ import type {
   ImageDomainProviderRoute,
   LicensingAdminRoute,
   LicensingRoute,
+  MediaLibrariesRoute,
+  MediaRoute,
   NotificationsRoute,
   OAuthGrantsRoute,
   ObjectsRoute,
@@ -37,10 +42,13 @@ import type {
   TrashRoute,
   UserQuotasRoute,
   UsersRoute,
+  WorkspaceTorrentsRoute,
 } from '@server/app'
 import { hc } from 'hono/client'
+import { requestLanguageHeaders } from './request-language'
 
-const opts = { init: { credentials: 'include' as RequestCredentials } }
+// Every request names the UI language, so API error messages come back in it.
+const opts = { init: { credentials: 'include' as RequestCredentials }, headers: requestLanguageHeaders }
 const absoluteUrlBase = (path: string) => {
   const origin = typeof window === 'undefined' ? 'http://localhost' : window.location.origin
   return new URL(path, origin).toString()
@@ -70,11 +78,14 @@ export const adminSiteInvitations = hc<AdminSiteInvitationsRoute>('/api/site/inv
 export const emailConfig = hc<EmailConfigRoute>('/api/site/settings/email', opts)
 export const imageDomainProviderApi = hc<ImageDomainProviderRoute>('/api/site/settings/image-domains', opts)
 export const teamsApi = hc<TeamsRoute>('/api/teams', opts)
-export const publicTeamsApi = hc<PublicTeamsRoute>('/api/teams')
+export const publicTeamsApi = hc<PublicTeamsRoute>('/api/teams', { headers: requestLanguageHeaders })
 export const notificationsApi = hc<NotificationsRoute>('/api/notifications', opts)
 // One announcements resource (user feed + admin management, gated per-route).
 export const announcementsApi = hc<AnnouncementsRoute>('/api/site/announcements', opts)
 export const backgroundJobsApi = hc<BackgroundJobsRoute>('/api/background-jobs', opts)
+export const mediaLibrariesApi = hc<MediaLibrariesRoute>('/api/media-libraries', opts)
+export const mediaApi = hc<MediaRoute>('/api/media', opts)
+export const downloadTasksLiveApi = hc<DownloadTasksLiveRoute>(absoluteUrlBase('/api/downloads/progress-socket'), opts)
 export const eventsUrlApi = hc<EventsRoute>(absoluteUrlBase('/api/events'), opts)
 
 // Shares are a single resource; separate clients only because Hono RPC types
@@ -88,6 +99,9 @@ export const licensingApi = hc<LicensingRoute>('/api/site/licensing', opts)
 export const licensingAdminApi = hc<LicensingAdminRoute>('/api/site/licensing', opts)
 export const brandingAdminApi = hc<BrandingAdminRoute>('/api/site/settings/branding', opts)
 export const adminAuditApi = hc<AdminAuditRoute>('/api/site/audit-events', opts)
+export const adminTorrentsApi = hc<AdminTorrentsRoute>('/api/site/torrents', opts)
+export const workspaceTorrentsApi = hc<WorkspaceTorrentsRoute>('/api/torrents', opts)
+export const adminTorrentSettingsApi = hc<AdminTorrentSettingsRoute>('/api/site/settings/torrents', opts)
 export const adminOverviewApi = hc<AdminOverviewRoute>('/api/site/analytics', opts)
 export const siteStatsApi = hc<AdminStatsRoute>('/api/site/analytics', opts)
 export const publicSiteInvitations = hc<PublicSiteInvitationsRoute>('/api/site/invitations', opts)

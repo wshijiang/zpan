@@ -1,6 +1,9 @@
 import { type ApiKeyMetadata, ApiKeyTemplate } from '@shared/api-key-templates'
+import { DirType } from '@shared/constants'
 import type { OAuthProviderConfig } from '@shared/oauth-providers'
 import type {
+  ActorProfile,
+  AdminTorrent,
   AllowedImageMime,
   AnnouncementInput,
   CloudCreditBalanceResponse,
@@ -15,7 +18,14 @@ import type {
   DownloaderHeartbeatInput,
   DownloadTaskActionInput,
   EmailSettings,
+  EpisodeMediaMetadata,
   ImageDomainProviderResponse,
+  ImageDomainProviderSaveResult,
+  InviteCode,
+  InviteCodeListItem,
+  MediaLibrary,
+  MediaMetadata,
+  MovieMediaMetadata,
   OAuthConsentContext,
   OAuthConsentResult,
   OAuthConsentSubmit,
@@ -27,11 +37,14 @@ import type {
   PublicUser,
   RedeemGiftCardResponse,
   ReplaceStorageInput,
+  ReplaceTorrentSettingsInput,
   ShareObjectItem,
   ShareObjectsResponse,
   ShareReadmeResponse,
   SiteConfig,
   SiteSettings,
+  TorrentSettings,
+  TvShowMediaMetadata,
   UpdateDownloaderCreditBillingInput,
   UpdateDownloaderInput,
   UpdateDownloadTaskInput,
@@ -43,6 +56,10 @@ import type {
   UpdateSiteRegistrationInput,
   UpdateSiteWebDavInput,
   UpdateStorageEgressBillingInput,
+  WorkspaceTorrent,
+  WorkspaceTorrentDetail,
+  WorkspaceTorrentFileLink,
+  WorkspaceTorrentTransfer,
 } from '@shared/schemas'
 import type {
   AdminAuditEvent,
@@ -53,6 +70,7 @@ import type {
   AdminDashboardStorageStats,
   AdminDashboardTrafficStats,
   AdminOverview,
+  AdminUserListItem,
   Announcement,
   AuditEvent,
   AuthProvider,
@@ -62,6 +80,7 @@ import type {
   BindingState,
   BrandingConfig,
   BrandingField,
+  BrandingStyle,
   BrandingThemeMode,
   BrandingThemePresetId,
   BrandingThemeValues,
@@ -95,6 +114,8 @@ import type {
   StorageUsageSortDirection,
   StorageUsageSortField,
 } from '@shared/types'
+import i18next from 'i18next'
+import { requestLanguageHeaders } from './request-language'
 import {
   adminAuditApi,
   adminDownloadersApi,
@@ -102,6 +123,8 @@ import {
   adminQuotas,
   adminSiteInvitations,
   adminTeams,
+  adminTorrentSettingsApi,
+  adminTorrentsApi,
   announcementsApi,
   authedSharesApi,
   authProviders,
@@ -111,6 +134,7 @@ import {
   configzApi,
   downloaderSelfApi,
   downloadTasksApi,
+  downloadTasksLiveApi,
   emailConfig,
   eventsUrlApi,
   ihostApi,
@@ -119,6 +143,8 @@ import {
   inviteCodes,
   licensingAdminApi,
   licensingApi,
+  mediaApi,
+  mediaLibrariesApi,
   notificationsApi,
   oauthGrantsApi,
   objects,
@@ -133,6 +159,7 @@ import {
   trash,
   userQuotas,
   users,
+  workspaceTorrentsApi,
 } from './rpc'
 
 export type { Storage, StorageObject }
@@ -141,20 +168,28 @@ export function getSiteConfig() {
   return unwrap<SiteConfig>(configzApi.index.$get())
 }
 
+export type CursorPageRequest = { pageToken?: string; pageSize?: number }
+
+function cursorQuery(opts: CursorPageRequest): { pageSize: string; pageToken?: string } {
+  return { pageSize: String(opts.pageSize ?? 20), ...(opts.pageToken ? { pageToken: opts.pageToken } : {}) }
+}
+
 export function getStorageUsage() {
   return unwrap<StorageUsageResponse>(storageUsageApi.index.$get())
 }
 
 export function listStorageUsageItems(
   category: StorageUsageCategory,
-  page = 1,
-  pageSize = 20,
-  sortBy: StorageUsageSortField = 'size',
-  sortDir: StorageUsageSortDirection = 'desc',
+  opts: CursorPageRequest & { sortBy?: StorageUsageSortField; sortDir?: StorageUsageSortDirection } = {},
 ) {
-  return unwrap<PaginatedResponse<StorageUsageItem>>(
+  return unwrap<CursorPage<StorageUsageItem>>(
     storageUsageApi.items.$get({
-      query: { category, page: String(page), pageSize: String(pageSize), sortBy, sortDir },
+      query: {
+        category,
+        sortBy: opts.sortBy ?? 'size',
+        sortDir: opts.sortDir ?? 'desc',
+        ...cursorQuery(opts),
+      },
     }),
   )
 }
@@ -265,9 +300,9 @@ function toErrorBody(status: number, raw: unknown): ApiErrorBody {
 
 const SESSION_REQUEST_TIMEOUT_MS = 10_000
 
-export function isNameConflictError(
-  err: unknown,
-): err is ApiError & { metadata: { conflictingName: string; conflictingId: string } } {
+export function isNameConflictError(err: unknown): err is ApiError & {
+  metadata: { conflictingName: string; conflictingId: string }
+} {
   return err instanceof ApiError && err.status === 409 && err.reason === 'NAME_CONFLICT'
 }
 
@@ -305,8 +340,25 @@ export function listObjectsByPath(
   return unwrap<CursorPage<ObjectListItem>>(objects.index.$get({ query }))
 }
 
+// The live folder at exactly `path`, or null when none is there. The listing
+// matches names case-insensitively and children by their exact parent path, so a
+// folder that differs only in case does not count.
+export async function findFolderByPath(path: string): Promise<ObjectListItem | null> {
+  const slash = path.lastIndexOf('/')
+  const name = path.slice(slash + 1)
+  const page = await unwrap<CursorPage<ObjectListItem>>(
+    objects.index.$get({ query: { path: slash === -1 ? '' : path.slice(0, slash), name, pageSize: '1' } }),
+  )
+  const item = page.items[0]
+  return item && item.name === name && item.dirtype !== DirType.FILE ? item : null
+}
+
 export function getObject(id: string) {
   return unwrap<StorageObject & { downloadUrl?: string }>(objects[':id'].$get({ param: { id } }))
+}
+
+export function getObjectCreator(id: string) {
+  return unwrap<ActorProfile>(objects[':id'].creator.$get({ param: { id } }))
 }
 
 // POST /api/objects returns a folder, or a file draft with `upload` instructions:
@@ -392,7 +444,8 @@ export function transferObject(
 
 // ── Trash (the /objects grouping for trashed items) ──────────────────────────
 
-// Lists trashed objects, roots only (a trashed folder is one entry).
+// Lists trashed objects, roots only (a trashed folder is one entry; an item
+// trashed before its folder is listed on its own as well).
 export function listTrash(opts: { pageToken?: string; pageSize?: number } = {}) {
   return unwrap<CursorPage<StorageObject>>(
     trash.objects.$get({
@@ -473,6 +526,13 @@ export function serverEventsUrl() {
   return eventsUrlApi.index.$url()
 }
 
+// The WebSocket that carries the workspace's live download progress (ADR 0025).
+export function downloadTasksLiveUrl() {
+  const url = downloadTasksLiveApi.index.$url()
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
+  return url
+}
+
 export function listDownloaders() {
   return unwrap<PaginatedResponse<Downloader>>(adminDownloadersApi.index.$get())
 }
@@ -533,6 +593,120 @@ export function cancelBackgroundJob(id: string) {
 
 export function retryBackgroundJob(id: string) {
   return unwrap<BackgroundJob>(backgroundJobsApi[':id'].retries.$post({ param: { id } }))
+}
+
+// Media Libraries API
+
+// The file manager joins libraries to folders by id, so it needs every page.
+// Scraped movies, newest first: what the downloader wrote into file metadata.
+export interface Movie {
+  id: string
+  path: string
+  media: MovieMediaMetadata
+  posterUrl?: string
+}
+
+export function listMovies(opts: { pageToken?: string; pageSize?: number; search?: string } = {}) {
+  return unwrap<CursorPage<Movie>>(
+    mediaApi.movies.$get({
+      query: {
+        pageSize: String(opts.pageSize ?? 24),
+        ...(opts.pageToken ? { pageToken: opts.pageToken } : {}),
+        ...(opts.search ? { search: opts.search } : {}),
+      },
+    }),
+  )
+}
+
+export function getMovie(id: string) {
+  return unwrap<Movie>(mediaApi.movies[':id'].$get({ param: { id } }))
+}
+
+// Scraped TV shows: the show folders the downloader wrote show metadata on.
+export interface Show {
+  id: string
+  path: string
+  media: TvShowMediaMetadata
+  posterUrl?: string
+}
+
+// An episode video anywhere inside a show folder.
+export interface Episode {
+  id: string
+  path: string
+  media: EpisodeMediaMetadata
+  stillUrl?: string
+}
+
+export function listShows(opts: { pageToken?: string; pageSize?: number; search?: string } = {}) {
+  return unwrap<CursorPage<Show>>(
+    mediaApi.shows.$get({
+      query: {
+        pageSize: String(opts.pageSize ?? 24),
+        ...(opts.pageToken ? { pageToken: opts.pageToken } : {}),
+        ...(opts.search ? { search: opts.search } : {}),
+      },
+    }),
+  )
+}
+
+export function getShow(id: string) {
+  return unwrap<Show>(mediaApi.shows[':id'].$get({ param: { id } }))
+}
+
+// A show's episodes, ordered by season and then episode number.
+export function listShowEpisodes(id: string, opts: { pageToken?: string; pageSize?: number } = {}) {
+  return unwrap<CursorPage<Episode>>(
+    mediaApi.shows[':id'].episodes.$get({
+      param: { id },
+      query: {
+        pageSize: String(opts.pageSize ?? 50),
+        ...(opts.pageToken ? { pageToken: opts.pageToken } : {}),
+      },
+    }),
+  )
+}
+
+// The movie, show or episode match an object carries; null when it has none.
+export async function getMediaMatch(id: string): Promise<MediaMetadata | null> {
+  try {
+    return await unwrap<MediaMetadata>(objects[':id'].metadata.media.$get({ param: { id } }))
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) return null
+    throw error
+  }
+}
+
+export function setMediaMatch(id: string, media: MediaMetadata) {
+  return unwrap<MediaMetadata>(objects[':id'].metadata.media.$put({ param: { id }, json: media }))
+}
+
+export function clearMediaMatch(id: string) {
+  return discard(objects[':id'].metadata.media.$delete({ param: { id } }))
+}
+
+export async function listMediaLibraries(): Promise<MediaLibrary[]> {
+  const libraries: MediaLibrary[] = []
+  let pageToken: string | undefined
+  do {
+    const query: Record<string, string> = { pageSize: '100', ...(pageToken ? { pageToken } : {}) }
+    const page = await unwrap<CursorPage<MediaLibrary>>(mediaLibrariesApi.index.$get({ query }))
+    libraries.push(...page.items)
+    pageToken = page.nextPageToken ?? undefined
+  } while (pageToken)
+  return libraries
+}
+
+export function createMediaLibrary(folderId: string) {
+  return unwrap<MediaLibrary>(mediaLibrariesApi.index.$post({ json: { folderId } }))
+}
+
+export function deleteMediaLibrary(id: string) {
+  return discard(mediaLibrariesApi[':id'].$delete({ param: { id } }))
+}
+
+export function scanMediaLibrary(id: string) {
+  return unwrap<BackgroundJob>(mediaLibrariesApi[':id'].scans.$post({ param: { id } }))
 }
 
 // Admin dashboard stats
@@ -685,8 +859,8 @@ export interface TeamSummary {
   createdAt: number
 }
 
-export function listTeams() {
-  return unwrap<{ items: TeamSummary[]; total: number }>(adminTeams.index.$get())
+export function listTeams(opts: CursorPageRequest = {}) {
+  return unwrap<CursorPage<TeamSummary>>(adminTeams.index.$get({ query: cursorQuery(opts) }))
 }
 
 export function getTeam(orgId: string) {
@@ -806,20 +980,8 @@ export function deleteAuthProvider(providerId: string) {
 
 // Invite Codes API
 
-export interface InviteCode {
-  id: string
-  code: string
-  createdBy: string
-  usedBy: string | null
-  usedAt: string | null
-  expiresAt: string | null
-  createdAt: string
-}
-
-export function listInviteCodes(page = 1, pageSize = 20) {
-  return unwrap<{ items: InviteCode[]; total: number }>(
-    inviteCodes.index.$get({ query: { page: String(page), pageSize: String(pageSize) } }),
-  )
+export function listInviteCodes(opts: CursorPageRequest = {}) {
+  return unwrap<CursorPage<InviteCodeListItem>>(inviteCodes.index.$get({ query: cursorQuery(opts) }))
 }
 
 export function generateInviteCodes(count: number, expiresInDays?: number) {
@@ -834,10 +996,8 @@ export function deleteInviteCode(id: string) {
 
 // Site Invitations API
 
-export function listSiteInvitations(page = 1, pageSize = 20) {
-  return unwrap<{ items: SiteInvitation[]; total: number }>(
-    adminSiteInvitations.index.$get({ query: { page: String(page), pageSize: String(pageSize) } }),
-  )
+export function listSiteInvitations(opts: CursorPageRequest = {}) {
+  return unwrap<CursorPage<SiteInvitation>>(adminSiteInvitations.index.$get({ query: cursorQuery(opts) }))
 }
 
 export function createSiteInvitation(email: string) {
@@ -881,7 +1041,7 @@ export function getImageDomainProvider() {
 }
 
 export function saveImageDomainProvider(data: ImageDomainProviderData) {
-  return unwrap<{ success: true }>(imageDomainProviderApi.index.$put({ json: data }))
+  return unwrap<ImageDomainProviderSaveResult>(imageDomainProviderApi.index.$put({ json: data }))
 }
 
 export function testImageDomainProvider() {
@@ -892,15 +1052,22 @@ export function testImageDomainProvider() {
 
 export type { PublicUser }
 
+export function listUsers(opts: CursorPageRequest & { search?: string } = {}) {
+  const search = opts.search?.trim()
+  return unwrap<CursorPage<AdminUserListItem>>(
+    users.index.$get({ query: { ...cursorQuery(opts), ...(search ? { q: search } : {}) } }),
+  )
+}
+
 export function getProfile(username: string) {
   return unwrap<PublicProfile>(users[':username'].$get({ param: { username } }))
 }
 
 // Teams Activity API
 
-export function listTeamActivities(teamId: string, page = 1, pageSize = 20) {
-  return unwrap<PaginatedResponse<AuditEvent>>(
-    teamsApi[':teamId'].activity.$get({ param: { teamId }, query: { page: String(page), pageSize: String(pageSize) } }),
+export function listTeamActivities(teamId: string, opts: CursorPageRequest = {}) {
+  return unwrap<CursorPage<AuditEvent>>(
+    teamsApi[':teamId'].activity.$get({ param: { teamId }, query: cursorQuery(opts) }),
   )
 }
 
@@ -1054,6 +1221,19 @@ export function buildShareObjectUrl(token: string, ref: string): string {
   return `/api/shares/${token}/objects/${ref}`
 }
 
+// The share page's inline preview. It asks for a preview, which does not count
+// against the share's download limit, and resolves to a presigned URL once so
+// the preview's own range requests never return to the server.
+export async function resolveSharePreviewUrl(token: string, ref: string): Promise<string> {
+  const body = await unwrap<{ downloadUrl: string }>(
+    fetch(`${buildShareObjectUrl(token, ref)}?purpose=preview&downloadUrl=1`, {
+      credentials: 'include',
+      headers: requestLanguageHeaders(),
+    }),
+  )
+  return body.downloadUrl
+}
+
 export interface SaveShareInput {
   targetOrgId: string
   targetParent: string
@@ -1084,6 +1264,51 @@ export function updateIhostConfig(data: { customDomain?: string | null; refererA
   return unwrap<IhostConfigResponse>(ihostConfigApi.index.$put({ json: { enabled: true, ...data } }))
 }
 
+// Admin Torrents: every torrent on the instance, eviction, retention and capacity.
+
+export function listTorrents(opts: CursorPageRequest = {}) {
+  return unwrap<CursorPage<AdminTorrent>>(adminTorrentsApi.index.$get({ query: cursorQuery(opts) }))
+}
+
+export function evictTorrent(id: string) {
+  return discard(adminTorrentsApi[':id'].$delete({ param: { id } }))
+}
+
+export function getTorrentSettings() {
+  return unwrap<TorrentSettings>(adminTorrentSettingsApi.index.$get())
+}
+
+export function replaceTorrentSettings(input: ReplaceTorrentSettingsInput) {
+  return unwrap<TorrentSettings>(adminTorrentSettingsApi.index.$put({ json: input }))
+}
+
+// The workspace's Torrents list (ADR 0020).
+
+export function listWorkspaceTorrents(opts: CursorPageRequest & { search?: string } = {}) {
+  const query = { ...cursorQuery(opts), ...(opts.search ? { search: opts.search } : {}) }
+  return unwrap<CursorPage<WorkspaceTorrent>>(workspaceTorrentsApi.index.$get({ query }))
+}
+
+export function getWorkspaceTorrent(id: string) {
+  return unwrap<WorkspaceTorrentDetail>(workspaceTorrentsApi[':id'].$get({ param: { id } }))
+}
+
+export function createWorkspaceTorrentFileLink(id: string, fileId: string) {
+  return unwrap<WorkspaceTorrentFileLink>(
+    workspaceTorrentsApi[':id'].files[':fileId'].links.$post({ param: { id, fileId } }),
+  )
+}
+
+export function deleteWorkspaceTorrent(id: string) {
+  return discard(workspaceTorrentsApi[':id'].$delete({ param: { id } }))
+}
+
+export function saveWorkspaceTorrentToDrive(id: string, folder: string) {
+  return unwrap<WorkspaceTorrentTransfer>(
+    workspaceTorrentsApi[':id'].transfers.$post({ param: { id }, json: { folder } }),
+  )
+}
+
 export function deleteIhostConfig() {
   return ihostConfigApi.index.$delete().then((res) => {
     if (!res.ok) throw new ApiError(res.status, toErrorBody(res.status, { error: res.statusText }))
@@ -1108,6 +1333,14 @@ export function revokeOAuthGrant(grantId: string) {
   return discard(oauthGrantsApi['oauth-grants'][':grantId'].$delete({ param: { grantId } }))
 }
 
+export function revokeOAuthGrantWorkspace(grantId: string, workspaceId: string) {
+  return discard(
+    oauthGrantsApi['oauth-grants'][':grantId'].workspaces[':workspaceId'].$delete({
+      param: { grantId, workspaceId },
+    }),
+  )
+}
+
 // Image Host API Keys (via better-auth apiKey plugin)
 
 export interface IhostApiKey {
@@ -1129,7 +1362,9 @@ export interface CreateIhostApiKeyResult extends IhostApiKey {
 }
 
 async function apiKeyFetch<T>(path: string, options: RequestInit): Promise<T> {
-  const res = await fetch(`/api/auth${path}`, { credentials: 'include', ...options })
+  const headers = new Headers(requestLanguageHeaders())
+  for (const [name, value] of new Headers(options.headers)) headers.set(name, value)
+  const res = await fetch(`/api/auth${path}`, { credentials: 'include', ...options, headers })
   if (!res.ok) {
     const parsed = await res.json().catch(() => ({}))
     throw new ApiError(res.status, toErrorBody(res.status, parsed))
@@ -1218,6 +1453,35 @@ export function revokeRemoteDownloadApiKey(keyId: string) {
   })
 }
 
+// StremThru API Keys (via better-auth apiKey plugin): addons such as MediaFusion
+// use them against /stremthru, bound to one workspace.
+
+export type StremThruApiKey = IhostApiKey
+
+export interface CreateStremThruApiKeyResult extends StremThruApiKey {
+  key: string
+}
+
+export function createStremThruApiKey(organizationId: string, name: string) {
+  return apiKeyFetch<CreateStremThruApiKeyResult>('/api-key/create', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      configId: ApiKeyTemplate.STREMTHRU,
+      name,
+      organizationId,
+    }),
+  })
+}
+
+export function revokeStremThruApiKey(keyId: string) {
+  return apiKeyFetch<{ success: boolean }>('/api-key/delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ configId: ApiKeyTemplate.STREMTHRU, keyId }),
+  })
+}
+
 // Licensing API
 
 export type { BindingState }
@@ -1282,14 +1546,18 @@ async function fetchSession(): Promise<SessionData> {
   const timeout = window.setTimeout(() => controller.abort(), SESSION_REQUEST_TIMEOUT_MS)
 
   try {
-    const res = await fetch('/api/auth/get-session', { credentials: 'include', signal: controller.signal })
+    const res = await fetch('/api/auth/get-session', {
+      credentials: 'include',
+      signal: controller.signal,
+      headers: requestLanguageHeaders(),
+    })
     if (!res.ok) {
       const body = await res.json().catch(() => ({}))
       throw new ApiError(res.status, toErrorBody(res.status, body))
     }
     return res.json()
   } catch (error) {
-    if (controller.signal.aborted) throw new Error('Session request timed out')
+    if (controller.signal.aborted) throw new Error(i18next.t('common.requestTimedOut'))
     throw error
   } finally {
     window.clearTimeout(timeout)
@@ -1356,11 +1624,11 @@ export function uploadToS3(url: string, file: File, options: UploadToS3Options =
         resolve()
         return
       }
-      reject(new Error('Upload failed'))
+      reject(new Error(i18next.t('uploadPanel.failed')))
     }
     xhr.onerror = () => {
       options.signal?.removeEventListener('abort', abort)
-      reject(new Error('Upload failed'))
+      reject(new Error(i18next.t('uploadPanel.failed')))
     }
     xhr.onabort = () => {
       options.signal?.removeEventListener('abort', abort)
@@ -1407,18 +1675,18 @@ export function uploadPartToS3(url: string, blob: Blob, options: UploadPartOptio
       if (xhr.status >= 200 && xhr.status < 300) {
         const etag = xhr.getResponseHeader('ETag')
         if (!etag) {
-          reject(new Error('Missing ETag — the storage bucket must expose the ETag header via CORS'))
+          reject(new Error(i18next.t('uploadPanel.missingEtag')))
           return
         }
         options.onProgress?.({ loaded: blob.size, total: blob.size })
         resolve(etag.replace(/"/g, ''))
         return
       }
-      reject(new Error('Upload failed'))
+      reject(new Error(i18next.t('uploadPanel.failed')))
     }
     xhr.onerror = () => {
       options.signal?.removeEventListener('abort', abort)
-      reject(new Error('Upload failed'))
+      reject(new Error(i18next.t('uploadPanel.failed')))
     }
     xhr.onabort = () => {
       options.signal?.removeEventListener('abort', abort)
@@ -1484,6 +1752,7 @@ async function putImageMultipart(url: string, file: File): Promise<{ url: string
     method: 'PUT',
     body: form,
     credentials: 'include',
+    headers: requestLanguageHeaders(),
   })
   if (!res.ok) {
     const parsed = await res.json().catch(() => ({}))
@@ -1530,6 +1799,7 @@ export async function saveBranding(data: {
   theme_mode?: BrandingThemeMode
   theme_preset?: BrandingThemePresetId
   theme_custom?: BrandingThemeValues
+  theme_style?: Partial<BrandingStyle>
 }): Promise<BrandingConfig> {
   const form = new FormData()
   if (data.logo) form.set('logo', data.logo)
@@ -1547,11 +1817,15 @@ export async function saveBranding(data: {
     form.set('theme_sidebar_accent_color', data.theme_custom.sidebar_accent_color)
     form.set('theme_ring_color', data.theme_custom.ring_color)
   }
+  for (const [option, level] of Object.entries(data.theme_style ?? {})) {
+    if (level) form.set(`theme_${option}`, level)
+  }
 
   const res = await fetch('/api/site/settings/branding', {
     method: 'PUT',
     body: form,
     credentials: 'include',
+    headers: requestLanguageHeaders(),
   })
   if (!res.ok) {
     const parsed = await res.json().catch(() => ({}))
@@ -1579,16 +1853,13 @@ export interface AdminAuditFilter {
   createdTo?: string
 }
 
-export function listAdminAuditLogs(page = 1, pageSize = 20, filter: AdminAuditFilter = {}) {
-  const query: Record<string, string> = {
-    page: String(page),
-    pageSize: String(pageSize),
-  }
+export function listAdminAuditLogs(opts: CursorPageRequest = {}, filter: AdminAuditFilter = {}) {
+  const query: Record<string, string> = cursorQuery(opts)
   if (filter.orgId) query.orgId = filter.orgId
   if (filter.userId) query.userId = filter.userId
   if (filter.action) query.action = filter.action
   if (filter.targetType) query.targetType = filter.targetType
   if (filter.createdFrom) query.createdFrom = filter.createdFrom
   if (filter.createdTo) query.createdTo = filter.createdTo
-  return unwrap<PaginatedResponse<AdminAuditEvent>>(adminAuditApi.index.$get({ query }))
+  return unwrap<CursorPage<AdminAuditEvent>>(adminAuditApi.index.$get({ query }))
 }

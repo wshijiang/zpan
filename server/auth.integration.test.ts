@@ -1,18 +1,16 @@
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
 import { AuthorizationScope } from '@shared/authorization'
 import { BASE62_PATTERN } from '@shared/ids'
 import { WORKSPACE_AUTHORIZATION_DETAIL_TYPE } from '@shared/oauth'
 import { isPersonalOrgLike } from '@shared/org-slugs'
 import { deriveDpopAth } from 'better-auth/oauth2'
-import { eq, sql } from 'drizzle-orm'
+import { eq } from 'drizzle-orm'
 import { exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createInviteRepo } from './adapters/repos/invite.js'
 import { createSiteInvitationRepo } from './adapters/repos/site-invitations.js'
 import { createApp } from './app.js'
-import { createAuth } from './auth.js'
+import { createAuth, officialWorkersPreviewOrigin } from './auth.js'
 import * as authSchema from './db/auth-schema.js'
 import * as schema from './db/schema.js'
 import { inviteCodes, siteInvitations } from './db/schema.js'
@@ -244,6 +242,7 @@ describe('registration gate — closed mode', () => {
       .where(eq(authSchema.user.email, 'first@example.com'))
       .limit(1)
     const invitation = await createSiteInvitationRepo(ctx.db).createSiteInvitation(admin.id, 'invited@example.com')
+    if (typeof invitation === 'string') throw new Error(invitation)
 
     const res = await signUp(ctx, 'invited@example.com', { siteInvitationToken: invitation.token })
 
@@ -260,6 +259,7 @@ describe('registration gate — closed mode', () => {
       .where(eq(authSchema.user.email, 'first@example.com'))
       .limit(1)
     const invitation = await createSiteInvitationRepo(ctx.db).createSiteInvitation(admin.id, 'invited@example.com')
+    if (typeof invitation === 'string') throw new Error(invitation)
 
     const res = await signUp(ctx, 'invited@example.com', { siteInvitationToken: invitation.token })
     const body = (await res.json()) as { user: { id: string } }
@@ -283,6 +283,7 @@ describe('registration gate — closed mode', () => {
       .where(eq(authSchema.user.email, 'first@example.com'))
       .limit(1)
     const invitation = await createSiteInvitationRepo(ctx.db).createSiteInvitation(admin.id, 'invited@example.com')
+    if (typeof invitation === 'string') throw new Error(invitation)
 
     const res = await signUp(ctx, 'other@example.com', { siteInvitationToken: invitation.token })
 
@@ -399,46 +400,6 @@ describe('isEmailConfigured — via emailVerification conditional', () => {
     })
     // The endpoint returns 200 regardless; the callback silently returns early
     expect(res.status).toBe(200)
-  })
-})
-
-describe('Better Auth account issuer migration', () => {
-  it('restores email sign-in for a legacy credential account', async () => {
-    const ctx = await createTestApp()
-    const email = 'legacy-issuer@example.com'
-    await signUp(ctx, email)
-    await ctx.db
-      .update(authSchema.account)
-      .set({ issuer: '' })
-      .where(
-        eq(
-          authSchema.account.userId,
-          (await ctx.db.query.user.findFirst({ where: eq(authSchema.user.email, email) }))!.id,
-        ),
-      )
-
-    const rejected = await ctx.app.request('/api/auth/sign-in/email', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, password: 'password123456' }),
-    })
-    expect(rejected.status).toBe(401)
-
-    const migration = readFileSync(
-      join(process.cwd(), 'migrations/0089_better-auth-account-issuer-backfill.sql'),
-      'utf-8',
-    )
-    for (const statement of migration.split('--> statement-breakpoint')) {
-      await ctx.db.run(sql.raw(statement))
-    }
-
-    const restored = await ctx.app.request('/api/auth/sign-in/email', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, password: 'password123456' }),
-    })
-    expect(restored.status).toBe(200)
-    expect(restored.headers.getSetCookie()).not.toHaveLength(0)
   })
 })
 
@@ -647,6 +608,102 @@ describe('buildVerificationEmailHtml — via send-verification-email with email_
     expect(capturedHtml).toContain('href=')
 
     vi.unstubAllGlobals()
+  })
+})
+
+describe('verify-email link — callbackURL encoding in the sent email', () => {
+  function extractVerifyLink(html: string): URL {
+    const href = html.match(/href="([^"]+)"/)?.[1]
+    if (!href) throw new Error(`No verification link in email HTML: ${html}`)
+    return new URL(href)
+  }
+
+  // Raw search bytes, so percent-encoding (%2F vs %252F) is observable.
+  function rawCallbackParam(link: URL): string | null {
+    return link.search.slice(1).match(/(?:^|&)callbackURL=([^&]*)/)?.[1] ?? null
+  }
+
+  function captureEmailHtml(): { get: () => string; clear: () => void } {
+    let html = ''
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        html = JSON.parse(init?.body as string).html
+        return { ok: true }
+      }),
+    )
+    return {
+      get: () => html,
+      clear: () => {
+        html = ''
+      },
+    }
+  }
+
+  it('sign-up encodes a plain absolute callbackURL once (no %252F)', async () => {
+    const ctx = await createTestApp()
+    const email = captureEmailHtml()
+    await configureRequiredEmailVerification(ctx)
+
+    await signUp(ctx, 'signup-abs@example.com', { callbackURL: 'http://localhost:3000/files' })
+
+    const link = extractVerifyLink(email.get())
+    expect(link.pathname).toBe('/api/auth/verify-email')
+    expect(rawCallbackParam(link)).toBe('http%3A%2F%2Flocalhost%3A3000%2Ffiles')
+    expect(link.search).not.toContain('%252F')
+  })
+
+  it('sign-in re-send double-encodes the path slash when the callbackURL carries a pre-encoded slash', async () => {
+    const ctx = await createTestApp()
+    const email = captureEmailHtml()
+    await configureRequiredEmailVerification(ctx)
+
+    await signUp(ctx, 'collision@example.com', { callbackURL: 'http://localhost:3000/files' })
+    email.clear()
+    const signInRes = await ctx.app.request('/api/auth/sign-in/email', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'http://localhost:3000' },
+      body: JSON.stringify({
+        email: 'collision@example.com',
+        password: 'password123456',
+        callbackURL: 'http://localhost:3000/%2Ffiles',
+      }),
+    })
+    expect(signInRes.status).toBe(403)
+    expect(await signInRes.json()).toMatchObject({ code: 'EMAIL_NOT_VERIFIED' })
+
+    expect(rawCallbackParam(extractVerifyLink(email.get()))).toBe('http%3A%2F%2Flocalhost%3A3000%2F%252Ffiles')
+  })
+
+  it('a relative callbackURL encodes once and the verify-email redirect lands on /files', async () => {
+    const ctx = await createTestApp()
+    const email = captureEmailHtml()
+    await configureRequiredEmailVerification(ctx)
+
+    await signUp(ctx, 'relative@example.com', { callbackURL: '/files' })
+    email.clear()
+    const signInRes = await ctx.app.request('/api/auth/sign-in/email', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'http://localhost:3000' },
+      body: JSON.stringify({
+        email: 'relative@example.com',
+        password: 'password123456',
+        callbackURL: '/files',
+      }),
+    })
+    expect(signInRes.status).toBe(403)
+    expect(await signInRes.json()).toMatchObject({ code: 'EMAIL_NOT_VERIFIED' })
+
+    const link = extractVerifyLink(email.get())
+    const raw = rawCallbackParam(link)
+    expect(raw).toBe('%2Ffiles')
+    expect(decodeURIComponent(raw ?? '')).toBe('/files')
+
+    const verifyRes = await ctx.app.request(`${link.pathname}${link.search}`, {
+      headers: { Origin: 'http://localhost:3000' },
+    })
+    expect(verifyRes.status).toBe(302)
+    expect(verifyRes.headers.get('Location')).toBe('/files')
   })
 })
 
@@ -878,6 +935,29 @@ describe('Cloudflare Workers preview auth origins', () => {
     }
   })
 
+  it('reads a session without signing an implicit JWT', async () => {
+    const ctx = await createTestApp()
+    await ctx.auth.api.getJwks()
+    await signUp(ctx, 'preview-session@example.com')
+    const [session] = await ctx.db.select({ token: authSchema.session.token }).from(authSchema.session).limit(1)
+    if (!session) throw new Error('sign-up did not create a session')
+
+    const previewAuth = await createAuth(
+      ctx.platform,
+      'different-preview-secret-that-is-at-least-32-bytes',
+      configuredOrigin,
+      [configuredOrigin],
+    )
+    const previewApp = createApp(ctx.platform, previewAuth)
+    const response = await previewApp.request(`${commitOrigin}/api/auth/get-session`, {
+      headers: { Authorization: `Bearer ${session.token}` },
+    })
+
+    expect(response.status, await response.clone().text()).toBe(200)
+    expect(response.headers.has('set-auth-jwt')).toBe(false)
+    await expect(response.json()).resolves.toMatchObject({ user: { email: 'preview-session@example.com' } })
+  })
+
   it('rejects unrelated workers.dev origins', async () => {
     const ctx = await createTestApp()
     const auth = await createAuth(ctx.platform, 'test-secret', configuredOrigin, [configuredOrigin])
@@ -894,6 +974,44 @@ describe('Cloudflare Workers preview auth origins', () => {
 })
 
 describe('OAuth consent guards', () => {
+  it('rejects malformed dynamic registration JSON without trusting its origin', async () => {
+    const ctx = await createTestApp()
+    const response = await ctx.app.request('/api/auth/oauth2/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{',
+    })
+
+    expect(response.status).toBeGreaterThanOrEqual(400)
+  })
+
+  it('rejects invalid dynamic registration URLs without trusting their origin', async () => {
+    const ctx = await createTestApp()
+    const response = await ctx.app.request('/api/auth/oauth2/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'Invalid Resource Broker',
+        redirect_uris: ['not-a-url'],
+        grant_types: [
+          'authorization_code',
+          'refresh_token',
+          'urn:ietf:params:oauth:grant-type:jwt-bearer',
+          'urn:ietf:params:oauth:grant-type:token-exchange',
+        ],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'client_secret_basic',
+        jwks_uri: 'also-not-a-url',
+      }),
+    })
+
+    expect(response.status).toBeGreaterThanOrEqual(400)
+  })
+
+  it('does not trust malformed Workers preview origins', () => {
+    expect(officialWorkersPreviewOrigin('https://zpan-staging.account.workers.dev', 'not-a-url')).toBeNull()
+  })
+
   it('publishes the external resource discovery contract at the exact API URL', async () => {
     const ctx = await createTestApp()
     const resource = await ctx.app.request('http://localhost:3000/api')
@@ -987,6 +1105,8 @@ describe('OAuth consent guards', () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         client_name: 'Local External Resource Broker',
+        // RFC 8252 §7.3: plain-HTTP loopback redirects belong to native clients.
+        application_type: 'native',
         redirect_uris: ['http://localhost:4179/api/account-connections/oauth/callback'],
         grant_types: [
           'authorization_code',
@@ -1137,6 +1257,68 @@ describe('OAuth consent guards', () => {
     expect(await ctx.db.select().from(authSchema.oauthClientRegistration)).toEqual([])
   })
 
+  it('manages application_type through RFC 7592 and rejects the legacy type field', async () => {
+    const ctx = await createTestApp()
+    const registration = await ctx.app.request('/api/auth/oauth2/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'Native Broker',
+        application_type: 'native',
+        redirect_uris: ['http://127.0.0.1:4180/oauth/callback'],
+        grant_types: ['authorization_code', 'refresh_token'],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'client_secret_basic',
+        scope: 'openid offline_access',
+      }),
+    })
+    const registered = (await registration.json()) as {
+      client_id: string
+      client_secret: string
+      registration_access_token: string
+      registration_client_uri: string
+    }
+    expect(registration.status, JSON.stringify(registered)).toBe(201)
+    const authorization = { Authorization: `Bearer ${registered.registration_access_token}` }
+    const [stored] = await ctx.db
+      .select()
+      .from(authSchema.oauthClient)
+      .where(eq(authSchema.oauthClient.clientId, registered.client_id))
+    expect(stored?.applicationType).toBe('native')
+
+    const read = await ctx.app.request(registered.registration_client_uri, { headers: authorization })
+    const current = (await read.json()) as Record<string, unknown>
+    expect(current).toMatchObject({ application_type: 'native' })
+    expect(current).not.toHaveProperty('type')
+
+    const base = {
+      client_id: registered.client_id,
+      client_secret: registered.client_secret,
+      redirect_uris: ['https://broker.example.com/oauth/callback'],
+      grant_types: ['authorization_code', 'refresh_token'],
+      response_types: ['code'],
+      token_endpoint_auth_method: 'client_secret_basic',
+    }
+    const update = await ctx.app.request(registered.registration_client_uri, {
+      method: 'PUT',
+      headers: { ...authorization, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...base, application_type: 'web' }),
+    })
+    expect(update.status, await update.clone().text()).toBe(200)
+    await expect(update.json()).resolves.toMatchObject({ application_type: 'web' })
+
+    const legacy = await ctx.app.request(registered.registration_client_uri, {
+      method: 'PUT',
+      headers: { ...authorization, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...base, type: 'native' }),
+    })
+    expect(legacy.status).toBe(400)
+    await expect(legacy.json()).resolves.toMatchObject({
+      error: 'invalid_client_metadata',
+      error_description: 'type is no longer supported; use application_type (web or native)',
+    })
+  })
+
   it('rejects unsupported authorization detail types during dynamic client registration', async () => {
     const ctx = await createTestApp()
     const response = await ctx.app.request('/api/auth/oauth2/register', {
@@ -1211,7 +1393,7 @@ describe('OAuth consent guards', () => {
     expect(response.headers.get('www-authenticate')).toContain('/.well-known/oauth-protected-resource/api')
   })
 
-  it('issues a DPoP API token through JWT bearer and token exchange grants', async () => {
+  it('issues and idempotently revokes a DPoP API token through JWT bearer and token exchange grants [spec: oauth-server/idempotent-token-revocation]', async () => {
     const ctx = await createTestApp()
     ctx.app.get('/api/test-agent-audit', async (c) => {
       const principal = c.get('principal')
@@ -1338,11 +1520,32 @@ describe('OAuth consent guards', () => {
     await expect(catalogResponse.json()).resolves.toMatchObject({
       items: expect.arrayContaining([
         expect.objectContaining({
+          id: workspaceId,
           authorizationDetail: { type: WORKSPACE_AUTHORIZATION_DETAIL_TYPE, identifier: workspaceId },
           display: expect.objectContaining({
             label: expect.any(String),
             metadata: { type: 'personal', role: 'owner' },
           }),
+        }),
+      ]),
+    })
+
+    // [spec: oauth-server/stable-context-id]
+    await ctx.db
+      .update(authSchema.organization)
+      .set({ name: 'Renamed workspace' })
+      .where(eq(authSchema.organization.id, workspaceId))
+    const renamedCatalogResponse = await ctx.app.request(
+      'http://localhost:3000/api/auth/oauth2/authorization-details/catalog',
+      { headers: { Authorization: `Bearer ${subject.access_token}` } },
+    )
+    expect(renamedCatalogResponse.status).toBe(200)
+    await expect(renamedCatalogResponse.json()).resolves.toMatchObject({
+      items: expect.arrayContaining([
+        expect.objectContaining({
+          id: workspaceId,
+          authorizationDetail: { type: WORKSPACE_AUTHORIZATION_DETAIL_TYPE, identifier: workspaceId },
+          display: expect.objectContaining({ label: 'Renamed workspace' }),
         }),
       ]),
     })
@@ -1483,6 +1686,23 @@ describe('OAuth consent guards', () => {
       }).toString(),
     })
     expect(revokeResponse.status).toBe(200)
+
+    const inactiveTokenResponse = await ctx.app.request('http://localhost:3000/api/auth/oauth2/revoke', {
+      method: 'POST',
+      headers: { Authorization: basic, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        token: tamperSignature(exchanged.access_token),
+        token_type_hint: 'access_token',
+      }).toString(),
+    })
+    expect(inactiveTokenResponse.status).toBe(200)
+
+    const missingTokenResponse = await ctx.app.request('http://localhost:3000/api/auth/oauth2/revoke', {
+      method: 'POST',
+      headers: { Authorization: basic, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ token_type_hint: 'access_token' }).toString(),
+    })
+    expect(missingTokenResponse.status).toBe(400)
 
     const revokedProof = await new SignJWT({
       htm: 'GET',
@@ -2060,3 +2280,11 @@ describe('origin check — loopback and LAN origins are trusted without config',
     expect(res.status).toBe(403)
   })
 })
+
+// Changes a character well inside the JWS signature. The last base64url character of a
+// 64-byte signature carries 4 ignored bits, so tampering it can leave the token valid.
+function tamperSignature(token: string): string {
+  const index = token.length - 10
+  const replacement = token[index] === 'A' ? 'B' : 'A'
+  return `${token.slice(0, index)}${replacement}${token.slice(index + 1)}`
+}

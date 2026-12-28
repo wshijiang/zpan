@@ -4,7 +4,8 @@ import { organization, user } from '../../db/auth-schema'
 import { auditEvents } from '../../db/schema'
 import { assertAuditEvent } from '../../domain/audit-events'
 import type { Database } from '../../platform/interface'
-import type { AuditActorType, AuditRepo, RecordAuditEventInput } from '../../usecases/ports'
+import type { AuditActorProfile, AuditActorType, AuditRepo, RecordAuditEventInput } from '../../usecases/ports'
+import { afterCreatedAtId, keysetPage } from './keyset'
 
 export function auditEventValues(event: RecordAuditEventInput): typeof auditEvents.$inferInsert {
   assertAuditEvent(event)
@@ -60,13 +61,16 @@ export function idempotentSystemEventValues(input: {
 function normalizeActorType(value: string | null, userId?: string | null): AuditActorType {
   // Audit rows written before OAuth was generalized used the old compound actor type.
   if (value === ['agent', 'oauth'].join('_')) return 'oauth'
+  // Downloader records represent device identities. Keep the storage vocabulary
+  // compatible while exposing the product-level actor consistently.
+  if (value === 'downloader') return 'device'
   if (
     value === 'api_key' ||
     value === 'oauth' ||
     value === 'agent' ||
     value === 'anonymous' ||
     value === 'system' ||
-    value === 'downloader' ||
+    value === 'device' ||
     value === 'task-upload'
   )
     return value
@@ -80,9 +84,31 @@ function actorDisplayName(actorType: AuditActorType, actorRef: string | null): s
   if (actorType === 'oauth') return actorRef ? `OAuth:${actorRef}` : 'OAuth'
   if (actorType === 'agent') return actorRef ? `Agent:${actorRef}` : 'Agent'
   if (actorType === 'system') return actorRef ? `System:${actorRef}` : 'System'
-  if (actorType === 'downloader') return actorRef ? `Downloader:${actorRef}` : 'Downloader'
+  if (actorType === 'device') return actorRef ? `Device · ${actorRef}` : 'Device'
   if (actorType === 'task-upload') return actorRef ? `Task upload:${actorRef}` : 'Task upload'
   return ''
+}
+
+function actorProfile(
+  actorType: AuditActorType,
+  actorRef: string | null,
+  userId: string | null,
+  userName: string | null,
+  userImage: string | null,
+): AuditActorProfile {
+  if (actorType === 'user') {
+    return { name: userName ?? userId ?? 'User', image: userImage, resolved: userName !== null }
+  }
+  if (actorType === 'api_key') {
+    return { name: actorRef ? `API key · ${actorRef}` : 'API key', image: null, resolved: false }
+  }
+  if (actorType === 'oauth' || actorType === 'agent') {
+    return { name: actorRef ? `Agent · ${actorRef}` : 'Agent', image: null, resolved: false }
+  }
+  if (actorType === 'device') {
+    return { name: actorRef ? `Device · ${actorRef}` : 'Device', image: null, resolved: false }
+  }
+  return { name: actorDisplayName(actorType, actorRef), image: null, resolved: true }
 }
 
 export function createAuditRepo(db: Database): AuditRepo {
@@ -103,10 +129,8 @@ export function createAuditRepo(db: Database): AuditRepo {
     },
 
     async list(orgId, opts) {
-      const page = opts.page ?? 1
-      const pageSize = opts.pageSize ?? 20
-      const offset = (page - 1) * pageSize
-      const rows = await db
+      const { pageSize } = opts
+      const found = await db
         .select({
           id: auditEvents.id,
           orgId: auditEvents.orgId,
@@ -122,20 +146,13 @@ export function createAuditRepo(db: Database): AuditRepo {
           createdAt: auditEvents.createdAt,
           userName: user.name,
           userImage: user.image,
-          pageTotal: sql<number>`COUNT(*) OVER()`.as('page_total'),
         })
         .from(auditEvents)
         .leftJoin(user, eq(auditEvents.userId, user.id))
-        .where(eq(auditEvents.orgId, orgId))
-        .orderBy(desc(auditEvents.createdAt))
-        .limit(pageSize)
-        .offset(offset)
-
-      let total = Number(rows[0]?.pageTotal ?? 0)
-      if (rows.length === 0 && page > 1) {
-        const countRows = await db.select({ count: count() }).from(auditEvents).where(eq(auditEvents.orgId, orgId))
-        total = countRows[0]?.count ?? 0
-      }
+        .where(and(eq(auditEvents.orgId, orgId), afterCreatedAtId(auditEvents.createdAt, auditEvents.id, opts.after)))
+        .orderBy(desc(auditEvents.createdAt), desc(auditEvents.id))
+        .limit(pageSize + 1)
+      const { rows, next } = keysetPage(found, pageSize, (row) => ({ createdAt: row.createdAt, id: row.id }))
       const items = rows.map((row) => {
         const actorType = normalizeActorType(row.actorType, row.userId)
         return {
@@ -156,16 +173,15 @@ export function createAuditRepo(db: Database): AuditRepo {
             name: row.userName ?? actorDisplayName(actorType, row.actorRef),
             image: row.userImage ?? null,
           },
+          actor: actorProfile(actorType, row.actorRef, row.userId, row.userName, row.userImage),
         }
       })
 
-      return { items, total }
+      return { items, nextBoundary: next }
     },
 
     async listAdminAudit(opts) {
-      const page = opts.page ?? 1
-      const pageSize = Math.min(100, Math.max(1, opts.pageSize ?? 20))
-      const offset = (page - 1) * pageSize
+      const { pageSize } = opts
 
       const filters = [
         opts.orgId ? eq(auditEvents.orgId, opts.orgId) : undefined,
@@ -174,10 +190,10 @@ export function createAuditRepo(db: Database): AuditRepo {
         opts.targetType ? eq(auditEvents.targetType, opts.targetType) : undefined,
         opts.createdFrom ? gte(auditEvents.createdAt, opts.createdFrom) : undefined,
         opts.createdTo ? lte(auditEvents.createdAt, opts.createdTo) : undefined,
+        afterCreatedAtId(auditEvents.createdAt, auditEvents.id, opts.after),
       ].filter(Boolean) as Parameters<typeof and>
 
-      const whereClause = and(...filters)
-      const rows = await db
+      const found = await db
         .select({
           id: auditEvents.id,
           orgId: auditEvents.orgId,
@@ -194,21 +210,14 @@ export function createAuditRepo(db: Database): AuditRepo {
           userName: user.name,
           userImage: user.image,
           orgName: organization.name,
-          pageTotal: sql<number>`COUNT(*) OVER()`.as('page_total'),
         })
         .from(auditEvents)
         .leftJoin(user, eq(auditEvents.userId, user.id))
         .leftJoin(organization, eq(auditEvents.orgId, organization.id))
-        .where(whereClause)
-        .orderBy(desc(auditEvents.createdAt))
-        .limit(pageSize)
-        .offset(offset)
-
-      let total = Number(rows[0]?.pageTotal ?? 0)
-      if (rows.length === 0 && page > 1) {
-        const countRows = await db.select({ count: count() }).from(auditEvents).where(whereClause)
-        total = countRows[0]?.count ?? 0
-      }
+        .where(and(...filters))
+        .orderBy(desc(auditEvents.createdAt), desc(auditEvents.id))
+        .limit(pageSize + 1)
+      const { rows, next } = keysetPage(found, pageSize, (row) => ({ createdAt: row.createdAt, id: row.id }))
       const items = rows.map((row) => {
         const actorType = normalizeActorType(row.actorType, row.userId)
         return {
@@ -229,11 +238,12 @@ export function createAuditRepo(db: Database): AuditRepo {
             name: row.userName ?? actorDisplayName(actorType, row.actorRef),
             image: row.userImage ?? null,
           },
+          actor: actorProfile(actorType, row.actorRef, row.userId, row.userName, row.userImage),
           orgName: row.orgName ?? null,
         }
       })
 
-      return { items, total, page, pageSize }
+      return { items, nextBoundary: next }
     },
 
     async listByTarget(opts) {

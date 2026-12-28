@@ -1,12 +1,13 @@
 import { release as osRelease } from 'node:os'
-import { OpenAPIHono } from '@hono/zod-openapi'
 import { Scalar } from '@scalar/hono-api-reference'
 import { AuthorizationScope } from '@shared/authorization'
-import { OAUTH_RESOURCE_SCOPES, OAUTH_SCOPE_DESCRIPTIONS } from '@shared/oauth'
+import { OAUTH_RESOURCE_SCOPES, OAUTH_SCOPE_DESCRIPTIONS, oauthApiAudience } from '@shared/oauth'
 import type { Context } from 'hono'
 import { cors } from 'hono/cors'
 import type { Auth } from './auth'
+import { localizeAuthErrorResponse } from './auth/error-messages'
 import { addOAuthClientRegistrationManagementOpenApi } from './auth/oauth-client-registration-management'
+import { handleTokenRequestWithRefreshReplay } from './auth/oauth-refresh-replay'
 import { cacheServerTiming, runWithCacheEvents } from './cache/context'
 import { createDeps } from './composition'
 import { isPotentialWebDavPublicRequest, isWebDavPublicRequest } from './domain/webdav-public-url'
@@ -17,19 +18,23 @@ import { serveAvatarBlob } from './http/avatar-blobs'
 import backgroundJobs from './http/background-jobs'
 import { addRegisteredBetterAuthOpenApiOperations, DOWNLOADER_DEVICE_FLOW_TAG } from './http/better-auth-openapi'
 import { configz } from './http/configz'
-import downloadTasks, { downloaderTasksRoute } from './http/downloads/download-tasks'
+import downloadTasks, { downloaderTasksRoute, downloadTasksLiveRoute } from './http/downloads/download-tasks'
 import downloaders, { downloaderSelfRoute } from './http/downloads/downloaders'
 import { events } from './http/events'
 import ihostConfig from './http/image-hosting/config'
 import ihost from './http/image-hosting/images'
 import internal from './http/internal'
+import { media } from './http/media'
+import { mediaLibraries } from './http/media-libraries'
 import { notifications } from './http/notifications'
 import { oauthAuthorizationDetails } from './http/oauth-authorization-details'
 import { oauthGrants } from './http/oauth-grants'
+import objectChanges from './http/object-changes'
 import objects from './http/objects'
 import { addRequestIdOpenApi } from './http/openapi'
 import { adminQuotas, userQuotas } from './http/quotas'
 import redirect from './http/redirect'
+import { createRouter } from './http/router'
 import { authedShares, publicShares } from './http/shares'
 import { announcements } from './http/site/announcements'
 import { adminAudit } from './http/site/audit'
@@ -43,19 +48,22 @@ import { licensing, licensingAdmin } from './http/site/licensing'
 import { siteSettings } from './http/site/settings'
 import storages from './http/site/storages'
 import system from './http/site/system'
+import { adminTorrentSettings, adminTorrents } from './http/site/torrents'
+import { setSiteConfigSavedCookie } from './http/site-config-saved'
 import storageUsage from './http/storage-usage'
 import { cloudStore, cloudStoreWebhooks } from './http/store'
+import stremthru from './http/stremthru'
 import { adminTeams, publicTeams, teams } from './http/teams'
 import trash from './http/trash'
 import { users } from './http/users'
 import webdav from './http/webdav'
+import { workspaceTorrents } from './http/workspace-torrents'
 import { formatError } from './lib/errors'
 import { auditMiddleware } from './middleware/audit'
 import { authMiddleware } from './middleware/auth'
-import { isHandledError, jsonError } from './middleware/error-handler'
+import { isHandledError, jsonError, requestLanguage } from './middleware/error-handler'
 import { imageHostingDomain } from './middleware/image-hosting-domain'
 import { accessLog } from './middleware/logger'
-import type { Env } from './middleware/platform'
 import { platformMiddleware } from './middleware/platform'
 import type { Platform } from './platform/interface'
 import { getDeployPlatform } from './runtime-platform'
@@ -65,7 +73,7 @@ import { ensureSitePublicOrigin } from './usecases/site/public-origin'
 import { getSiteRoutingConfig } from './usecases/site/routing-config'
 
 export function createApp(platform: Platform, auth: Auth, deps: Deps = createDeps(platform)) {
-  const app = new OpenAPIHono<Env>()
+  const app = createRouter()
   const corsOrigins = getCorsOrigins(platform)
 
   app.use('/*', platformMiddleware(platform, auth))
@@ -79,6 +87,7 @@ export function createApp(platform: Platform, auth: Auth, deps: Deps = createDep
     }
     await runWithCacheEvents(async () => {
       await next()
+      setSiteConfigSavedCookie(c)
       const serverTiming = cacheServerTiming()
       if (serverTiming) c.res.headers.append('Server-Timing', serverTiming)
     })
@@ -88,6 +97,14 @@ export function createApp(platform: Platform, auth: Auth, deps: Deps = createDep
     await next()
   })
   app.use('/*', async (c, next) => {
+    if (platform.getEnv('ZPAN_PREVIEW') === 'true') {
+      const routing = await getSiteRoutingConfig(deps)
+      c.set('sitePublicOrigin', new URL(c.req.url).origin)
+      c.set('webDavEnabled', routing.webDavEnabled)
+      c.set('webDavDomain', '')
+      await next()
+      return
+    }
     if (isPotentialWebDavPublicRequest(c.req.url)) {
       const routing = await getSiteRoutingConfig(deps)
       c.set('webDavEnabled', routing.webDavEnabled)
@@ -127,6 +144,8 @@ export function createApp(platform: Platform, auth: Auth, deps: Deps = createDep
   app.use('/api/*', accessLog)
   app.use('/dav', accessLog)
   app.use('/dav/*', accessLog)
+  // StremThru keys arrive in headers, which the access log never records.
+  app.use('/stremthru/*', accessLog)
 
   app.use(
     '/api/*',
@@ -144,15 +163,24 @@ export function createApp(platform: Platform, auth: Auth, deps: Deps = createDep
   app.on(['POST', 'GET', 'HEAD', 'PUT', 'DELETE'], '/api/auth/*', async (c) => {
     const a = c.get('auth')
     const revokeRequest = c.req.path === '/api/auth/oauth2/revoke' ? c.req.raw.clone() : null
-    const response = await a.handler(c.req.raw)
+    const response =
+      c.req.path === '/api/auth/oauth2/token'
+        ? await handleTokenRequestWithRefreshReplay(c.req.raw, (request) => a.handler(request))
+        : await a.handler(c.req.raw)
     if (revokeRequest && response.status === 400) {
       const error = (await response
         .clone()
         .json()
         .catch(() => null)) as { error?: string } | null
-      if (error?.error === 'unsupported_token_type') {
-        const token = (await revokeRequest.formData()).get('token')
-        if (typeof token === 'string') {
+      const token = (await revokeRequest.formData()).get('token')
+      if (typeof token === 'string' && token.length > 0) {
+        if (error?.error === 'invalid_request') {
+          return new Response(null, {
+            status: 200,
+            headers: { 'Cache-Control': 'no-store', Pragma: 'no-cache' },
+          })
+        }
+        if (error?.error === 'unsupported_token_type') {
           await c.get('deps').oauth.revokeJwtAccessToken(c.get('platform').db, token)
           return new Response(null, {
             status: 200,
@@ -161,7 +189,7 @@ export function createApp(platform: Platform, auth: Auth, deps: Deps = createDep
         }
       }
     }
-    return response
+    return localizeAuthErrorResponse(response, requestLanguage(c.req.raw))
   })
 
   app.on(['GET', 'HEAD'], '/.well-known/oauth-authorization-server/api/auth', async (c) => {
@@ -193,10 +221,10 @@ export function createApp(platform: Platform, auth: Auth, deps: Deps = createDep
   })
 
   app.on(['GET', 'HEAD'], '/.well-known/oauth-protected-resource/api', async (c) => {
-    const origin = new URL(c.req.url).origin
     const authorizationServer = (await c.get('auth').$context).baseURL
+    // DPoP is per client (RFC 9449 `dpop_bound_access_tokens` at registration), so Bearer is accepted too.
     return c.json({
-      resource: `${origin}/api`,
+      resource: oauthApiAudience(authorizationServer),
       authorization_servers: [authorizationServer],
       bearer_methods_supported: ['header'],
       scopes_supported: OAUTH_RESOURCE_SCOPES,
@@ -258,6 +286,8 @@ export function createApp(platform: Platform, auth: Auth, deps: Deps = createDep
       bearerAuth: { type: 'http', scheme: 'bearer' },
       oauth2: {
         type: 'oauth2',
+        description:
+          'Send the access token as `Authorization: Bearer`. A client registered with `dpop_bound_access_tokens` sends `Authorization: DPoP` with a DPoP proof instead.',
         flows: {
           authorizationCode: {
             authorizationUrl: '/api/auth/oauth2/authorize',
@@ -284,26 +314,6 @@ export function createApp(platform: Platform, auth: Auth, deps: Deps = createDep
         oauthAuthorizationServer: '/.well-known/oauth-authorization-server/api/auth',
         oauthProtectedResource: '/.well-known/oauth-protected-resource/api',
       },
-      'x-cli-config': {
-        profiles: {
-          default: {
-            credentials: {
-              oauth2: {
-                auth: {
-                  type: 'api-key',
-                  params: {
-                    in: 'header',
-                    name: 'Authorization',
-                    value: 'DPoP',
-                    provider: 'realmroot-target',
-                    scopes: OAUTH_RESOURCE_SCOPES.join(' '),
-                  },
-                },
-              },
-            },
-          },
-        },
-      },
     })
     addRequestIdOpenApi(doc)
 
@@ -315,6 +325,7 @@ export function createApp(platform: Platform, auth: Auth, deps: Deps = createDep
   app.get('/api/docs', Scalar({ url: '/api/openapi.json', title: 'ZPan API' }))
 
   app.route('/dav', webdav)
+  app.route('/stremthru', stremthru)
 
   // Resolve the caller's principal for API routes that can use it. Public,
   // identity-independent health/config responses skip session resolution so
@@ -364,6 +375,7 @@ export function createApp(platform: Platform, auth: Auth, deps: Deps = createDep
   // Authorization comes from each authRoute declaration, so a single resource
   // path can serve public, user, and admin callers.
   app.route('/api/objects', objects)
+  app.route('/api/object-changes', objectChanges)
   app.route('/api/shares', authedShares)
   app.route('/api/trash', trash)
   app.route('/api', oauthGrants)
@@ -386,7 +398,11 @@ export function createApp(platform: Platform, auth: Auth, deps: Deps = createDep
   app.route('/api/site', system)
   app.route('/api/notifications', notifications)
   app.route('/api/background-jobs', backgroundJobs)
+  app.route('/api/media-libraries', mediaLibraries)
+  app.route('/api/torrents', workspaceTorrents)
+  app.route('/api/media', media)
   app.route('/api/downloads/tasks', downloadTasks)
+  app.route('/api/downloads/progress-socket', downloadTasksLiveRoute)
   app.route('/api/events', events)
   app.route('/api/downloads/downloaders', downloaderSelfRoute)
   app.route('/api/downloads/downloaders', downloaderTasksRoute)
@@ -395,6 +411,8 @@ export function createApp(platform: Platform, auth: Auth, deps: Deps = createDep
   app.route('/api/site/licensing', licensingAdmin)
   app.route('/api/site/settings/branding', brandingAdmin)
   app.route('/api/site/audit-events', adminAudit)
+  app.route('/api/site/torrents', adminTorrents)
+  app.route('/api/site/settings/torrents', adminTorrentSettings)
   app.route('/api/site/analytics', adminOverview)
   app.route('/api/site/analytics', adminStats)
   app.route('/api/downloads/downloaders', downloaders)
@@ -471,7 +489,10 @@ function getCorsOrigins(platform: Platform): Set<string> {
 }
 
 function agentScopeDescriptions(): Record<string, string> {
-  return { ...OAUTH_SCOPE_DESCRIPTIONS }
+  return {
+    ...OAUTH_SCOPE_DESCRIPTIONS,
+    [AuthorizationScope.WORKSPACES_DISCOVER]: 'Discover workspaces available to the connected account',
+  }
 }
 
 export type AppType = ReturnType<typeof createApp>
@@ -502,8 +523,11 @@ export type TeamsRoute = typeof teams
 export type PublicTeamsRoute = typeof publicTeams
 export type NotificationsRoute = typeof notifications
 export type BackgroundJobsRoute = typeof backgroundJobs
+export type MediaLibrariesRoute = typeof mediaLibraries
+export type MediaRoute = typeof media
 export type DownloadTasksRoute = typeof downloadTasks
 export type EventsRoute = typeof events
+export type DownloadTasksLiveRoute = typeof downloadTasksLiveRoute
 export type DownloadersRoute = typeof downloaders
 export type DownloaderSelfRoute = typeof downloaderSelfRoute
 export type DownloaderTasksRoute = typeof downloaderTasksRoute
@@ -514,6 +538,9 @@ export type LicensingRoute = typeof licensing
 export type LicensingAdminRoute = typeof licensingAdmin
 export type BrandingAdminRoute = typeof brandingAdmin
 export type AdminAuditRoute = typeof adminAudit
+export type AdminTorrentsRoute = typeof adminTorrents
+export type WorkspaceTorrentsRoute = typeof workspaceTorrents
+export type AdminTorrentSettingsRoute = typeof adminTorrentSettings
 export type AdminOverviewRoute = typeof adminOverview
 export type AdminStatsRoute = typeof adminStats
 export type StorageUsageRoute = typeof storageUsage

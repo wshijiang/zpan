@@ -1,26 +1,31 @@
 import { waitUntil } from 'cloudflare:workers'
 import { createCloudflareKvBackend } from '../server/adapters/cache/cloudflare-kv'
 import { createRuntimeCache, resolveCacheMode } from '../server/adapters/cache/runtime-cache'
-import { createArchiveJobsGateway } from '../server/adapters/gateways/archive-jobs'
 import { createShareRepo } from '../server/adapters/repos/share'
 import { createApp } from '../server/app'
 import type { Auth } from '../server/auth'
 import { createAuth } from '../server/auth'
+import { resolveAuthSecrets } from '../server/auth-secrets'
 import { createDeps } from '../server/composition'
-import { assertNormalizedIdentifiers } from '../server/db/id-normalization'
 import { isPotentialWebDavPublicRequest } from '../server/domain/webdav-public-url'
+import { siteConfigSavedAt } from '../server/http/site-config-saved'
 import { isHandledError, standaloneJsonError } from '../server/middleware/error-handler'
 import { handleImageHostingDomainRequest } from '../server/middleware/image-hosting-domain'
 import { createCloudflarePlatform } from '../server/platform/cloudflare'
 import { platformContext } from '../server/platform/context'
+import { runBackgroundJob } from '../server/usecases/background-job'
 import type { Deps } from '../server/usecases/deps'
-import type { ArchiveJobMessage, CacheService } from '../server/usecases/ports'
+import type { BackgroundJobMessage, CacheService } from '../server/usecases/ports'
 import { DirType } from '../shared/constants'
 import { handleScheduled } from './scheduled'
+
+export { DownloadHub } from './download-hub'
 
 interface Env {
   DB: D1Database
   BETTER_AUTH_SECRET: string
+  BETTER_AUTH_SECRETS?: string
+  ZPAN_PREVIEW?: string
   BETTER_AUTH_URL?: string
   TRUSTED_ORIGINS?: string
   ASSETS: Fetcher
@@ -37,7 +42,8 @@ const SHARE_TOKEN_RE = /^\/s\/([^/?#]+)/
 // request on the WebDAV hostname from fixing the primary app base URL without
 // allowing arbitrary Host headers to grow the cache. Changes to OAuth provider
 // configs or env vars take effect on isolate recycle.
-type AuthSlot = 'configured' | 'primary' | 'webdav'
+type AuthSlot = 'configured' | 'primary' | 'webdav' | `preview:${string}`
+export const APP_INITIALIZATION_TIMEOUT_MS = 10_000
 
 interface WorkerRuntime {
   platform: ReturnType<typeof createCloudflarePlatform>
@@ -46,7 +52,23 @@ interface WorkerRuntime {
   authBySlot: Map<AuthSlot, Auth>
   appBySlot: Map<AuthSlot, ReturnType<typeof createApp>>
   appInitBySlot: Map<AuthSlot, Promise<ReturnType<typeof createApp>>>
-  idNormalizationCheck: Promise<void>
+}
+
+type InitializeApp = (
+  runtime: WorkerRuntime,
+  env: Env,
+  baseURL: string,
+  trustedOrigins: string[],
+) => Promise<{ auth: Auth; app: ReturnType<typeof createApp> }>
+type KeepAlive = (promise: Promise<unknown>) => void
+
+const initializeApp: InitializeApp = async (runtime, env, baseURL, trustedOrigins) => {
+  const secret = resolveAuthSecrets(
+    (key) => (typeof env[key] === 'string' ? (env[key] as string) : undefined),
+    'BETTER_AUTH_SECRET is not configured for this deployment.',
+  )
+  const auth = await createAuth(runtime.platform, secret, baseURL, trustedOrigins, waitUntil)
+  return { auth, app: createApp(runtime.platform, auth, runtime.deps) }
 }
 
 let cachedRuntime: WorkerRuntime | undefined
@@ -75,25 +97,32 @@ function runtimeFor(env: Env): WorkerRuntime {
     authBySlot: new Map(),
     appBySlot: new Map(),
     appInitBySlot: new Map(),
-    idNormalizationCheck: assertNormalizedIdentifiers(platform.db),
   }
   return cachedRuntime
 }
 
-async function appForRequest(
+export async function appForRequest(
   runtime: WorkerRuntime,
   request: Request,
   env: Env,
+  initialize: InitializeApp = initializeApp,
+  keepAlive: KeepAlive = waitUntil,
 ): Promise<ReturnType<typeof createApp>> {
   const origin = new URL(request.url).origin
-  await runtime.idNormalizationCheck
   const webDavRequest = isPotentialWebDavPublicRequest(request.url)
   const inferredOrigin = origin
-  const baseURL = env.BETTER_AUTH_URL || inferredOrigin
+  const isPreview = env.ZPAN_PREVIEW === 'true'
+  const baseURL = isPreview ? inferredOrigin : env.BETTER_AUTH_URL || inferredOrigin
   const trustedOrigins = env.TRUSTED_ORIGINS?.split(',')
     .map((value) => value.trim())
     .filter(Boolean) || [inferredOrigin]
-  const slot: AuthSlot = env.BETTER_AUTH_URL ? 'configured' : webDavRequest ? 'webdav' : 'primary'
+  const slot: AuthSlot = isPreview
+    ? `preview:${origin}`
+    : env.BETTER_AUTH_URL
+      ? 'configured'
+      : webDavRequest
+        ? 'webdav'
+        : 'primary'
 
   const cachedApp = runtime.appBySlot.get(slot)
   const cachedAuth = runtime.authBySlot.get(slot)
@@ -102,19 +131,44 @@ async function appForRequest(
   const pendingApp = runtime.appInitBySlot.get(slot)
   if (pendingApp) return pendingApp
 
-  const appPromise = createAuth(runtime.platform, env.BETTER_AUTH_SECRET, baseURL, trustedOrigins, waitUntil).then(
-    (auth) => {
-      const app = createApp(runtime.platform, auth, runtime.deps)
-      runtime.authBySlot.set(slot, auth)
-      runtime.appBySlot.set(slot, app)
-      return app
-    },
-  )
+  // Keep the single cold-start initialization alive if its creating request is
+  // canceled, and bound it so a genuinely stuck dependency cannot poison the slot.
+  const appPromise = withTimeout(
+    initialize(runtime, env, baseURL, trustedOrigins),
+    APP_INITIALIZATION_TIMEOUT_MS,
+    'Worker app initialization timed out',
+  ).then(({ auth, app }) => {
+    // Preview aliases and deployment URLs need separate auth origins. Bound the
+    // isolate cache so historical deployment hostnames cannot accumulate forever.
+    if (isPreview && runtime.appBySlot.size >= 8) {
+      const oldest = runtime.appBySlot.keys().next().value
+      if (oldest) {
+        runtime.appBySlot.delete(oldest)
+        runtime.authBySlot.delete(oldest)
+      }
+    }
+    runtime.authBySlot.set(slot, auth)
+    runtime.appBySlot.set(slot, app)
+    return app
+  })
   runtime.appInitBySlot.set(slot, appPromise)
+  keepAlive(appPromise.catch(() => undefined))
   try {
     return await appPromise
   } finally {
-    runtime.appInitBySlot.delete(slot)
+    if (runtime.appInitBySlot.get(slot) === appPromise) runtime.appInitBySlot.delete(slot)
+  }
+}
+
+async function withTimeout<T>(operation: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  let timeoutId: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timeoutId = setTimeout(() => reject(new Error(message)), timeoutMs)
+  })
+  try {
+    return await Promise.race([operation, timeout])
+  } finally {
+    if (timeoutId !== undefined) clearTimeout(timeoutId)
   }
 }
 
@@ -125,7 +179,6 @@ export default {
       throw new Error('BETTER_AUTH_SECRET is not configured for this deployment.')
     }
     const runtime = runtimeFor(env)
-    await runtime.idNormalizationCheck
     const imageDomainResponse = await handleImageDomainBeforeAuth(request, env, runtime)
     if (imageDomainResponse) return imageDomainResponse
     const edgeCached = await matchConfigzResponseCache(request, runtime.cache)
@@ -147,16 +200,13 @@ export default {
   },
 
   async scheduled(event: ScheduledEvent, env: Env): Promise<void> {
-    await runtimeFor(env).idNormalizationCheck
     await handleScheduled(event, env)
   },
 
-  async queue(batch: MessageBatch<ArchiveJobMessage>, env: Env): Promise<void> {
-    const runtime = runtimeFor(env)
-    await runtime.idNormalizationCheck
-    const archiveJobs = createArchiveJobsGateway(runtime.platform)
+  async queue(batch: MessageBatch<BackgroundJobMessage>, env: Env): Promise<void> {
+    const { deps } = runtimeFor(env)
     for (const message of batch.messages) {
-      await archiveJobs.runMessage(message.body)
+      await runBackgroundJob(deps, message.body)
       message.ack()
     }
   },
@@ -181,7 +231,7 @@ async function handleImageDomainBeforeAuth(
     )
   } catch (error) {
     if (!isHandledError(error)) console.error(`image_domain.unhandled_error code=${String(error)}`)
-    return standaloneJsonError(error)
+    return standaloneJsonError(error, request)
   }
 }
 
@@ -211,6 +261,8 @@ async function matchConfigzResponseCache(request: Request, cache: CacheService):
   if (cache.mode !== 'distributed') return null
   const key = configzCacheKey(request, true)
   if (!key) return null
+  // The saving admin reads past this colo's copy; the app then refreshes it.
+  if (siteConfigSavedAt(request.headers.get('Cookie')) !== undefined) return null
   try {
     const matched = await responseCache.match(key)
     if (!matched) return null

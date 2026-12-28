@@ -479,6 +479,7 @@ describe('webdav usecase', () => {
       contentType: 'text/plain',
       contentLength: 9 as number | null,
       body: new Uint8Array(9),
+      createdBy: { type: 'api_key' as const, ref: 'key-1', issuer: null },
       ...overrides,
     })
 
@@ -503,6 +504,9 @@ describe('webdav usecase', () => {
           dirtype: DirType.FILE,
           status: 'active',
           object: storageKey,
+          createdByActorType: 'api_key',
+          createdByActorRef: 'key-1',
+          createdByActorIssuer: null,
         }),
       )
     })
@@ -523,10 +527,28 @@ describe('webdav usecase', () => {
       expect(deleteObject).not.toHaveBeenCalled()
     })
 
+    it('overwrites an existing object for compatible legacy owner IDs', async () => {
+      const existing = file('m1', { object: 'legacy_/existing-file-.txt', size: 20 })
+      const deps = makeDeps({ s3: { putObject: async () => 5 } })
+
+      await expect(
+        putWebDavFile(
+          deps,
+          putParams({
+            target: target({ matter: existing }),
+            contentLength: 5,
+            orgId: 'legacy_org',
+            userId: 'legacy-user',
+          }),
+        ),
+      ).resolves.toMatchObject({ ok: true, status: 204 })
+      expect(existing.object).toBe('legacy_/existing-file-.txt')
+    })
+
     it.each([
-      ['organization ID', { orgId: 'legacy_org' }],
-      ['user ID', { userId: 'legacy-user' }],
-    ])('rejects an invalid %s before overwriting an existing S3 object', async (component, overrides) => {
+      ['organization ID', { orgId: 'invalid/org' }],
+      ['user ID', { userId: 'invalid:user' }],
+    ])('rejects an unsafe %s before overwriting an existing S3 object', async (component, overrides) => {
       const putObject = vi.fn(async () => 5)
       const existing = file('m1', { object: 'legacy_/existing-file-.txt', size: 20 })
       const deps = makeDeps({ s3: { putObject } })
@@ -544,6 +566,20 @@ describe('webdav usecase', () => {
       const deps = makeDeps({ storageUsage: { reconcile }, s3: { putObject: async () => 5 } })
       await putWebDavFile(deps, putParams({ target: target({ matter: existing }), contentLength: 5 }))
       expect(reconcile).toHaveBeenCalledWith('ws1', ['st-1'])
+    })
+
+    it('reserves every byte of the new object in the storage when overwriting a torrent reference', async () => {
+      const calls: unknown[][] = []
+      const incrementUsageIfEffectiveQuotaAllows = vi.fn(async (...args: unknown[]) => {
+        calls.push(args)
+        return true
+      })
+      const existing = file('m1', { object: `bt/${'a'.repeat(40)}/entry-1`, size: 20 })
+      const deps = makeDeps({ s3: { putObject: async () => 30 }, quota: { incrementUsageIfEffectiveQuotaAllows } })
+      await putWebDavFile(deps, putParams({ target: target({ matter: existing }), contentLength: 30 }))
+      // The org pays the net 10 bytes; the storage, which never counted the
+      // torrent reference, gains all 30.
+      expect(calls).toEqual([['ws1', 'st-1', 10, true, undefined, 30]])
     })
 
     it('reserves the measured size after a streamed (no Content-Length) upload', async () => {
@@ -589,7 +625,13 @@ describe('webdav usecase', () => {
     it('creates a folder matter under the selected private storage', async () => {
       const create = vi.fn(async () => folder('Projects'))
       const deps = makeDeps({ matter: { create } })
-      await createWebDavCollection(deps, { orgId: 'ws-1', userId: 'u1', name: 'Projects', parent: 'Docs' })
+      await createWebDavCollection(deps, {
+        orgId: 'ws-1',
+        userId: 'u1',
+        name: 'Projects',
+        parent: 'Docs',
+        createdBy: { type: 'api_key', ref: 'key-1', issuer: null },
+      })
       expect(create).toHaveBeenCalledWith(
         expect.objectContaining({
           name: 'Projects',
@@ -598,6 +640,8 @@ describe('webdav usecase', () => {
           parent: 'Docs',
           object: '',
           status: 'active',
+          createdByActorType: 'api_key',
+          createdByActorRef: 'key-1',
         }),
       )
     })
@@ -702,6 +746,7 @@ describe('webdav usecase', () => {
       targetResourcePath: 'dst.txt',
       replacedMatterId: null,
       replacingTarget: false,
+      createdBy: { type: 'api_key' as const, ref: 'key-1', issuer: null },
       ...overrides,
     })
 
@@ -719,6 +764,12 @@ describe('webdav usecase', () => {
       expect(sourceMatter.object).toBe('legacy_/webdav-source-.txt')
       expect(destinationKey).toMatch(/^ws1\/u1\/\d{8}\/[A-Za-z0-9]{17}\.txt$/)
       expect(copyObject).toHaveBeenCalledWith(storage, sourceMatter.object, storage, destinationKey)
+      expect(copy).toHaveBeenCalledWith(expect.any(Object), '', destinationKey, {
+        onConflict: 'fail',
+        createdByActorType: 'api_key',
+        createdByActorRef: 'key-1',
+        createdByActorIssuer: null,
+      })
       expect(copyDeadProperties).toHaveBeenCalledWith('ws1', 'src.txt', 'dst.txt')
     })
 
@@ -776,6 +827,7 @@ describe('webdav usecase', () => {
       targetMatter: null,
       replacingTarget: false,
       depth: 'infinity' as const,
+      createdBy: { type: 'api_key' as const, ref: 'key-1', issuer: null },
       ...overrides,
     })
 
@@ -805,6 +857,12 @@ describe('webdav usecase', () => {
           object: expect.stringMatching(/^ws1\/u1\/\d{8}\/[A-Za-z0-9]{17}\.txt$/),
         },
       ])
+      expect(copy).toHaveBeenCalledWith(expect.any(Object), '', '', {
+        onConflict: 'fail',
+        createdByActorType: 'api_key',
+        createdByActorRef: 'key-1',
+        createdByActorIssuer: null,
+      })
     })
 
     it('copies only the root when depth=0', async () => {
@@ -863,6 +921,7 @@ describe('webdav usecase', () => {
         owner: 'tester',
         depth: '0',
         timeoutSeconds: 600,
+        createdBy: { type: 'api_key', ref: 'key-1', issuer: null },
       })
       expect(out).toEqual({ lock, created: false })
       expect(create).not.toHaveBeenCalled()
@@ -888,6 +947,7 @@ describe('webdav usecase', () => {
         owner: 'tester',
         depth: 'infinity',
         timeoutSeconds: 3600,
+        createdBy: { type: 'api_key', ref: 'key-1', issuer: null },
       })
       expect(out).not.toBeNull()
       if (!out) throw new Error('Expected lock to be created')
@@ -902,6 +962,8 @@ describe('webdav usecase', () => {
           dirtype: DirType.FILE,
           status: 'active',
           object: storageKey,
+          createdByActorType: 'api_key',
+          createdByActorRef: 'key-1',
         }),
       )
     })

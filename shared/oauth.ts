@@ -1,4 +1,5 @@
 import { AuthorizationScope, CANONICAL_AUTHORIZATION_SCOPES } from './authorization'
+import { OAUTH_GRANT_SCOPE_METADATA } from './oauth-scope-metadata'
 
 export const OAUTH_ACCESS_TOKEN_SECONDS = 15 * 60
 export const OAUTH_REFRESH_TOKEN_SECONDS = 30 * 24 * 60 * 60
@@ -15,29 +16,24 @@ export const OAUTH_RESOURCE_SCOPES = CANONICAL_AUTHORIZATION_SCOPES.filter(
 )
 export const OAUTH_GRANT_SCOPES = [...OAUTH_ACCOUNT_SCOPES, ...OAUTH_RESOURCE_SCOPES] as const
 export const OAUTH_SCOPES = [...OAUTH_STANDARD_SCOPES, ...OAUTH_GRANT_SCOPES] as const
-const EXPLICIT_SCOPE_DESCRIPTIONS: Partial<Record<AuthorizationScope, string>> = {
-  [AuthorizationScope.OBJECTS_READ]: 'List, inspect, and download objects',
-  [AuthorizationScope.OBJECTS_CREATE]: 'Create folders and upload objects',
-  [AuthorizationScope.OBJECTS_UPDATE]: 'Rename, move, and copy objects',
-  [AuthorizationScope.OBJECTS_DELETE]: 'Soft-delete objects',
-  [AuthorizationScope.OBJECTS_PURGE]: 'Permanently delete trashed objects',
-  [AuthorizationScope.SHARES_READ]: 'List and inspect shares',
-  [AuthorizationScope.SHARES_CREATE]: 'Create public shares',
-  [AuthorizationScope.SHARES_DELETE]: 'Revoke shares',
-  [AuthorizationScope.QUOTA_READ]: 'Inspect workspace quota',
-  [AuthorizationScope.QUOTA_PURCHASE]: 'Purchase workspace storage capacity',
-  [AuthorizationScope.STORAGE_USAGE_READ]: 'Inspect workspace storage usage',
-}
 export const OAUTH_SCOPE_DESCRIPTIONS: Record<(typeof OAUTH_RESOURCE_SCOPES)[number], string> = Object.fromEntries(
-  OAUTH_RESOURCE_SCOPES.map((scope) => [scope, describeScope(scope)]),
+  OAUTH_RESOURCE_SCOPES.map((scope) => [scope, OAUTH_GRANT_SCOPE_METADATA[scope].description.en]),
 ) as Record<(typeof OAUTH_RESOURCE_SCOPES)[number], string>
 
-function describeScope(scope: string): string {
-  if (scope in EXPLICIT_SCOPE_DESCRIPTIONS) return EXPLICIT_SCOPE_DESCRIPTIONS[scope as AuthorizationScope]!
-  const [resource, action] = scope.split(':')
-  return `${capitalize(action)} ${resource.replaceAll('-', ' ')}`
+/** The RFC 8707 resource, and access-token audience, of the ZPan API issued by the auth server at `baseURL`. */
+export function oauthApiAudience(baseURL: string): string {
+  return `${new URL(baseURL).origin}/api`
 }
 
-function capitalize(value: string): string {
-  return value.length === 0 ? value : value[0].toUpperCase() + value.slice(1)
+/** Whether an OAuth `scope` value asks for any ZPan API scope, as opposed to sign-in only. */
+export function requestsOAuthApiScope(scope: string | null | undefined): boolean {
+  return (scope ?? '').split(/\s+/).some((value) => (OAUTH_GRANT_SCOPES as readonly string[]).includes(value))
+}
+
+/**
+ * Only a client registered with the token-exchange grant (an Agent broker) holds a grant over several
+ * workspaces and narrows it to one per token. Every other client is granted exactly one workspace.
+ */
+export function isOAuthBrokerClient(grantTypes: readonly string[]): boolean {
+  return grantTypes.includes(TOKEN_EXCHANGE_GRANT_TYPE)
 }
